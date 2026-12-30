@@ -1,0 +1,6 @@
+{
+  "schemaVersion": 1,
+  "source": "product-image-review-data.json",
+  "notes": "Local-only image review decisions. No Firebase or Storage writes are performed.",
+  "decisions": {}
+}

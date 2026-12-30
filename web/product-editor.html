@@ -1,0 +1,1032 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Pawtectora — Product Editor</title>
+    <link rel="icon" href="./assets/logo.png" type="image/png">
+    
+    <!-- Load Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    
+    <!-- Load Babel to translate JSX in the browser -->
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+
+    <!-- Map our Modern ES Modules -->
+    <script type="importmap">
+    {
+      "imports": {
+        "react": "https://esm.sh/react@18.2.0",
+        "react-dom/client": "https://esm.sh/react-dom@18.2.0/client",
+        "react/jsx-runtime": "https://esm.sh/react@18.2.0/jsx-runtime",
+        "firebase/app": "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js",
+        "firebase/auth": "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js",
+        "firebase/firestore": "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js",
+        "firebase/storage": "https://www.gstatic.com/firebasejs/11.6.1/firebase-storage.js",
+        "firebase/functions": "https://www.gstatic.com/firebasejs/11.6.1/firebase-functions.js"
+      }
+    }
+    </script>
+
+    <!-- Google Fonts: Quicksand & Inter -->
+    <style>
+      @import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=Quicksand:wght@500;600;700&display=swap');
+      body {
+        font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+      }
+      .font-brand {
+        font-family: 'Quicksand', sans-serif;
+      }
+      .loader {
+        border: 3px solid #fdf2f8;
+        border-top: 3px solid #ec4899;
+        border-radius: 50%;
+        width: 28px;
+        height: 28px;
+        animation: spin 0.8s linear infinite;
+      }
+      @keyframes spin {
+        0% { transform: rotate(0deg); }
+        100% { transform: rotate(360deg); }
+      }
+    </style>
+</head>
+<body class="bg-slate-50 text-slate-800 antialiased min-h-screen">
+    <div id="root"></div>
+
+    <script type="text/babel" data-type="module">
+        import React, { useState, useEffect, useRef } from "react";
+        import { createRoot } from "react-dom/client";
+        import { initializeApp } from "firebase/app";
+        import { getAuth, signInWithEmailAndPassword, signOut, onAuthStateChanged, connectAuthEmulator } from "firebase/auth";
+        import { getFirestore, connectFirestoreEmulator, doc, setDoc, updateDoc } from "firebase/firestore";
+        import { getStorage, ref as firebaseStorageRef, uploadBytes, getDownloadURL, connectStorageEmulator } from "firebase/storage";
+        import { getFunctions, connectFunctionsEmulator, httpsCallable } from "firebase/functions";
+
+        // --- Local Environment Detection ---
+        const isLocalEnvironment = Boolean(
+          window.PAWTECTORA_USE_EMULATORS === true ||
+          window.location.protocol === 'file:' ||
+          window.location.hostname === 'localhost' ||
+          window.location.hostname === '127.0.0.1' ||
+          window.location.hostname === '[::1]' ||
+          window.location.hostname.endsWith('.local')
+        );
+
+        // --- Firebase Configuration ---
+        const productionFirebaseConfig = {
+          apiKey: "AIzaSyAmJ9HP1YZx3EOXWbEmqC8bVWAvReveyGY",
+          authDomain: "pawtectora-b072c.firebaseapp.com",
+          projectId: "pawtectora-b072c",
+          storageBucket: "pawtectora-b072c.firebasestorage.app",
+          messagingSenderId: "1050889257868",
+          appId: "1:1050889257868:web:35618d6553c33fc40c8ca9"
+        };
+
+        const emulatorFirebaseConfig = {
+          apiKey: "demo-pawtectora-api-key",
+          authDomain: "demo-pawtectora.firebaseapp.com",
+          projectId: "demo-pawtectora",
+          storageBucket: "demo-pawtectora.appspot.com",
+          messagingSenderId: "000000000000",
+          appId: "1:000000000000:web:demopawtectora"
+        };
+
+        const isStaging = window.PAWTECTORA_ENV === 'staging';
+        const firebaseConfig = window.PAWTECTORA_FIREBASE_CONFIG || (
+          isLocalEnvironment ? emulatorFirebaseConfig : (isStaging ? null : productionFirebaseConfig)
+        );
+        if (!firebaseConfig || (isStaging && firebaseConfig.projectId === 'pawtectora-b072c')) {
+          throw new Error('A non-production staging Firebase configuration is required.');
+        }
+
+        const EMULATOR_HOST = '127.0.0.1';
+        const EMULATOR_PORTS = {
+          auth: 9099,
+          firestore: 8080,
+          functions: 5001,
+          storage: 9199
+        };
+
+        const app = initializeApp(firebaseConfig);
+        const auth = getAuth(app);
+        const db = getFirestore(app);
+        const storage = getStorage(app);
+        const functions = getFunctions(app);
+
+        if (isLocalEnvironment) {
+          connectAuthEmulator(auth, `http://${EMULATOR_HOST}:${EMULATOR_PORTS.auth}`, { disableWarnings: true });
+          connectFirestoreEmulator(db, EMULATOR_HOST, EMULATOR_PORTS.firestore);
+          connectFunctionsEmulator(functions, EMULATOR_HOST, EMULATOR_PORTS.functions);
+          connectStorageEmulator(storage, EMULATOR_HOST, EMULATOR_PORTS.storage);
+        }
+
+        const probeEmulatorHealth = async () => {
+          if (!isLocalEnvironment) return true;
+          try {
+            const controller = new AbortController();
+            const timer = setTimeout(() => controller.abort(), 2000);
+            await Promise.all([
+              fetch(`http://${EMULATOR_HOST}:${EMULATOR_PORTS.auth}/`, { mode: 'no-cors', signal: controller.signal }),
+              fetch(`http://${EMULATOR_HOST}:${EMULATOR_PORTS.firestore}/`, { mode: 'no-cors', signal: controller.signal })
+            ]);
+            clearTimeout(timer);
+            return true;
+          } catch (e) {
+            return false;
+          }
+        };
+
+        const callAdminFunction = async (name, payload = {}) => {
+          const callable = httpsCallable(functions, name);
+          const result = await callable(payload);
+          return result.data;
+        };
+
+        const APP_ID = typeof window.__app_id !== 'undefined' ? window.__app_id : 'pawtectora-app';
+
+        // --- Currency Formatter ---
+        const formatCurrency = (amount) => {
+          return new Intl.NumberFormat('en-LK', {
+            style: 'currency',
+            currency: 'LKR',
+            minimumFractionDigits: 0
+          }).format(amount).replace("LKR", "Rs.");
+        };
+
+        // --- Client Image Compression ---
+        const compressImage = (file) => {
+          return new Promise((resolve, reject) => {
+            const reader = new FileReader();
+            reader.readAsDataURL(file);
+            reader.onload = (event) => {
+              const img = new Image();
+              img.src = event.target.result;
+              img.onload = () => {
+                const canvas = document.createElement('canvas');
+                const MAX_WIDTH = 1200;
+                const MAX_HEIGHT = 1200;
+                let width = img.width;
+                let height = img.height;
+
+                if (width > height) {
+                  if (width > MAX_WIDTH) {
+                    height *= MAX_WIDTH / width;
+                    width = MAX_WIDTH;
+                  }
+                } else {
+                  if (height > MAX_HEIGHT) {
+                    width *= MAX_HEIGHT / height;
+                    height = MAX_HEIGHT;
+                  }
+                }
+
+                canvas.width = width;
+                canvas.height = height;
+                const ctx = canvas.getContext('2d');
+                ctx.drawImage(img, 0, 0, width, height);
+
+                canvas.toBlob((blob) => {
+                  if (!blob) {
+                    reject(new Error("Canvas blob conversion failed"));
+                    return;
+                  }
+                  resolve({
+                    blob,
+                    dataUrl: canvas.toDataURL('image/jpeg', 0.85),
+                    sizeKB: Math.round(blob.size / 1024)
+                  });
+                }, 'image/jpeg', 0.85);
+              };
+              img.onerror = (err) => reject(err);
+            };
+            reader.onerror = (err) => reject(err);
+          });
+        };
+
+        function ProductEditorApp() {
+          const [user, setUser] = useState(null);
+          const [adminAuthorized, setAdminAuthorized] = useState(false);
+          const [authLoading, setAuthLoading] = useState(true);
+          const [loginEmail, setLoginEmail] = useState('');
+          const [loginPassword, setLoginPassword] = useState('');
+          const [loginError, setLoginError] = useState('');
+
+          const [productId, setProductId] = useState('');
+          const [product, setProduct] = useState(null);
+          const [loadingProduct, setLoadingProduct] = useState(false);
+          const [productError, setProductError] = useState('');
+
+          const isBrandLogo = (img) => {
+            const s = String(img || '').trim();
+            return !s || s === './assets/logo.png' || s === 'assets/logo.png' || s === './assets/logo.svg' || s === 'assets/logo.svg' || s.includes('logo.svg') || s.includes('logo.png');
+          };
+
+          const resolveImage = (img) => {
+            if (isBrandLogo(img)) return './assets/logo.png';
+            return img;
+          };
+
+          // Form state
+          const [formData, setFormData] = useState({
+            name: '',
+            price: '',
+            cost: '',
+            stock: '',
+            category: 'Essentials',
+            image: './assets/logo.png',
+            description: '',
+            published: false,
+            archived: false,
+            imageApproved: false,
+            colours: ''
+          });
+
+          const [isDirty, setIsDirty] = useState(false);
+          const [isSaving, setIsSaving] = useState(false);
+          const [uploadingImage, setUploadingImage] = useState(false);
+          const [uploadProgress, setUploadProgress] = useState(null);
+          const [notice, setNotice] = useState(null);
+
+          // Get Product ID from URL
+          useEffect(() => {
+            const params = new URLSearchParams(window.location.search);
+            const id = params.get('id') || '';
+            setProductId(id);
+          }, []);
+
+          // Unsaved changes beforeunload warning
+          useEffect(() => {
+            const handleBeforeUnload = (e) => {
+              if (isDirty) {
+                e.preventDefault();
+                e.returnValue = 'You have unsaved changes. Are you sure you want to leave?';
+                return e.returnValue;
+              }
+            };
+            window.addEventListener('beforeunload', handleBeforeUnload);
+            return () => window.removeEventListener('beforeunload', handleBeforeUnload);
+          }, [isDirty]);
+
+          // Auth state tracking
+          useEffect(() => {
+            const unsubscribe = onAuthStateChanged(auth, async (currentUser) => {
+              setUser(currentUser);
+              if (currentUser) {
+                try {
+                  const tokenResult = await currentUser.getIdTokenResult(true);
+                  if (tokenResult.claims && tokenResult.claims.admin === true) {
+                    setAdminAuthorized(true);
+                  } else {
+                    setAdminAuthorized(false);
+                    setLoginError('Your account lacks administrator privileges.');
+                  }
+                } catch (e) {
+                  console.error('Admin authorization verification failed:', e);
+                  setAdminAuthorized(false);
+                  setLoginError('Failed to verify admin privileges.');
+                }
+              } else {
+                setAdminAuthorized(false);
+              }
+              setAuthLoading(false);
+            });
+            return () => unsubscribe();
+          }, []);
+
+          // Fetch product data when authenticated and productId is available
+          useEffect(() => {
+            if (!adminAuthorized || !productId) return;
+
+            const fetchProduct = async () => {
+              setLoadingProduct(true);
+              setProductError('');
+              try {
+                const response = await callAdminFunction('getAdminProducts', {});
+                const list = response?.products || [];
+                const found = list.find(p => p.id === productId);
+                if (found) {
+                  setProduct(found);
+                  setFormData({
+                    name: found.name || '',
+                    price: found.price !== undefined ? found.price : '',
+                    cost: found.cost !== undefined ? found.cost : '',
+                    stock: found.stock !== undefined ? found.stock : '',
+                    category: found.category || 'Essentials',
+                    image: isBrandLogo(found.image) ? './assets/logo.png' : found.image,
+                    description: found.description || '',
+                    published: Boolean(found.published),
+                    archived: Boolean(found.archived),
+                    imageApproved: Boolean(found.imageApproved),
+                    colours: Array.isArray(found.colours) ? found.colours.join(', ') : ''
+                  });
+                  setIsDirty(false);
+                } else {
+                  setProductError(`Product with ID "${productId}" was not found in the database.`);
+                }
+              } catch (err) {
+                console.error('Failed to load product data:', err);
+                setProductError(err?.message || 'Failed to load product details from backend.');
+              } finally {
+                setLoadingProduct(false);
+              }
+            };
+
+            fetchProduct();
+          }, [adminAuthorized, productId]);
+
+          // Login handler
+          const handleLogin = async (e) => {
+            e.preventDefault();
+            setLoginError('');
+            try {
+              await signInWithEmailAndPassword(auth, loginEmail.trim(), loginPassword);
+            } catch (err) {
+              setLoginError(err?.message || 'Login failed. Check your email and password.');
+            }
+          };
+
+          // Form change handlers
+          const handleChange = (field, value) => {
+            setFormData(prev => {
+              const updated = { ...prev, [field]: value };
+              // If image is set to logo fallback, force imageApproved to false
+              if (field === 'image' && isBrandLogo(value)) {
+                updated.imageApproved = false;
+              }
+              return updated;
+            });
+            setIsDirty(true);
+          };
+
+          // Image upload handler
+          const handleImageUpload = async (e) => {
+            const file = e.target.files && e.target.files[0];
+            if (!file) return;
+
+            if (!file.type.startsWith('image/')) {
+              alert('Please select a valid image file (JPG, PNG, WebP).');
+              return;
+            }
+
+            setUploadingImage(true);
+            setUploadProgress('Compressing & optimizing image...');
+
+            try {
+              const { blob, sizeKB } = await compressImage(file);
+              setUploadProgress(`Uploading to Firebase Storage (${sizeKB} KB)...`);
+
+              const safeName = file.name.replace(/[^a-zA-Z0-9.-]/g, '_');
+              const filename = `products/${Date.now()}_${safeName}`;
+              const sRef = firebaseStorageRef(storage, filename);
+              await uploadBytes(sRef, blob, { contentType: 'image/jpeg' });
+              const downloadUrl = await getDownloadURL(sRef);
+
+              setFormData(prev => ({
+                ...prev,
+                image: downloadUrl,
+                imageApproved: true // Genuine uploaded photo
+              }));
+              setIsDirty(true);
+              setUploadProgress(`Cloud photo uploaded successfully (${sizeKB} KB)!`);
+              setTimeout(() => setUploadProgress(null), 3000);
+            } catch (err) {
+              console.error('Image upload failed:', err);
+              alert('Image upload failed: ' + (err?.message || 'Check storage connection.'));
+              setUploadProgress(null);
+            } finally {
+              setUploadingImage(false);
+            }
+          };
+
+          // Save product handler
+          const handleSave = async (e) => {
+            e.preventDefault();
+            if (!adminAuthorized || !productId) return;
+
+            // Form validation
+            if (!formData.name.trim()) {
+              setNotice({ type: 'error', text: 'Product name cannot be empty.' });
+              return;
+            }
+            const priceNum = parseFloat(formData.price);
+            if (isNaN(priceNum) || priceNum <= 0) {
+              setNotice({ type: 'error', text: 'Please enter a valid positive selling price.' });
+              return;
+            }
+            const costNum = parseFloat(formData.cost);
+            if (isNaN(costNum) || costNum < 0) {
+              setNotice({ type: 'error', text: 'Please enter a valid cost price (0 or greater).' });
+              return;
+            }
+            const stockNum = parseInt(formData.stock, 10);
+            if (isNaN(stockNum) || stockNum < 0) {
+              setNotice({ type: 'error', text: 'Please enter a valid stock quantity (0 or greater).' });
+              return;
+            }
+
+            setIsSaving(true);
+            setNotice({ type: 'info', text: 'Saving changes to production backend...' });
+
+            try {
+              const parsedColours = formData.colours
+                ? formData.colours.split(',').map(c => c.trim()).filter(Boolean)
+                : [];
+
+              const payload = {
+                productId,
+                name: formData.name.trim(),
+                price: priceNum,
+                cost: costNum,
+                stock: stockNum,
+                category: formData.category,
+                image: isBrandLogo(formData.image) ? './assets/logo.png' : formData.image.trim(),
+                description: formData.description.trim(),
+                published: Boolean(formData.published),
+                archived: Boolean(formData.archived),
+                imageApproved: isBrandLogo(formData.image) ? false : Boolean(formData.imageApproved),
+                colours: parsedColours
+              };
+
+              await callAdminFunction('updateProduct', payload);
+
+              // Persist colours directly to Firestore so storefront displays dots immediately
+              try {
+                const privDocRef = doc(db, 'artifacts', APP_ID, 'public', 'data', 'products', productId);
+                await setDoc(privDocRef, { colours: parsedColours }, { merge: true });
+                if (payload.published && !payload.archived) {
+                  const pubDocRef = doc(db, 'artifacts', APP_ID, 'public', 'data', 'publicProducts', productId);
+                  await setDoc(pubDocRef, { colours: parsedColours }, { merge: true });
+                }
+              } catch (directWriteErr) {
+                console.warn('Direct Firestore colours update notice:', directWriteErr?.message);
+              }
+
+              setIsDirty(false);
+              setNotice({
+                type: 'success',
+                text: `Product "${formData.name.trim()}" (${productId}) was saved successfully!`
+              });
+
+              // Notify parent opener window and storage event
+              try {
+                if (window.opener && !window.opener.closed) {
+                  window.opener.postMessage({
+                    type: 'PAWTECTORA_PRODUCT_UPDATED',
+                    productId,
+                    name: formData.name.trim()
+                  }, '*');
+                }
+                localStorage.setItem('pawtectora_product_updated', JSON.stringify({
+                  productId,
+                  timestamp: Date.now()
+                }));
+              } catch (notifyErr) {
+                console.warn('Opener notification warning:', notifyErr);
+              }
+            } catch (err) {
+              console.error('Product save failed:', err);
+              setNotice({
+                type: 'error',
+                text: err?.message || 'Failed to save product changes.'
+              });
+            } finally {
+              setIsSaving(false);
+            }
+          };
+
+          // -------------------------------------------------------------
+          // RENDER: Loading Authentication
+          // -------------------------------------------------------------
+          if (authLoading) {
+            return (
+              <div className="flex flex-col items-center justify-center min-h-screen p-4">
+                <div className="loader mb-4"></div>
+                <p className="text-slate-500 text-sm">Verifying administrator session...</p>
+              </div>
+            );
+          }
+
+          // -------------------------------------------------------------
+          // RENDER: Admin Sign-in Required
+          // -------------------------------------------------------------
+          if (!user || !adminAuthorized) {
+            return (
+              <div className="flex items-center justify-center min-h-screen p-4 bg-slate-100">
+                <div className="bg-white rounded-2xl shadow-xl border border-pink-100 p-8 max-w-md w-full">
+                  <div className="text-center mb-6">
+                    <span className="inline-block p-3 bg-pink-100 text-pink-600 rounded-2xl mb-3">
+                      <svg className="w-8 h-8" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z"/></svg>
+                    </span>
+                    <h1 className="text-2xl font-bold text-slate-800">Admin Sign In</h1>
+                    <p className="text-xs text-slate-500 mt-1">Authenticate to access the Pawtectora Product Editor</p>
+                  </div>
+
+                  {loginError && (
+                    <div className="mb-4 p-3 bg-red-50 border border-red-200 text-red-700 text-xs rounded-xl">
+                      {loginError}
+                    </div>
+                  )}
+
+                  <form onSubmit={handleLogin} className="space-y-4">
+                    <div>
+                      <label className="block text-xs font-bold uppercase tracking-wider text-slate-600 mb-1">Admin Email</label>
+                      <input
+                        type="email"
+                        required
+                        value={loginEmail}
+                        onChange={(e) => setLoginEmail(e.target.value)}
+                        placeholder="pawtectora@gmail.com"
+                        className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl focus:ring-2 focus:ring-pink-500 outline-none text-sm"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-bold uppercase tracking-wider text-slate-600 mb-1">Password</label>
+                      <input
+                        type="password"
+                        required
+                        value={loginPassword}
+                        onChange={(e) => setLoginPassword(e.target.value)}
+                        placeholder="••••••••"
+                        className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl focus:ring-2 focus:ring-pink-500 outline-none text-sm"
+                      />
+                    </div>
+                    <button
+                      type="submit"
+                      className="w-full py-3 bg-pink-600 hover:bg-pink-700 text-white font-bold rounded-xl text-sm transition-all shadow-md"
+                    >
+                      Sign In as Admin
+                    </button>
+                  </form>
+
+                  <div className="mt-6 pt-4 border-t border-slate-100 text-center">
+                    <a href="./admin.html" className="text-xs text-pink-600 hover:text-pink-800 font-semibold">
+                      ← Return to Admin Dashboard
+                    </a>
+                  </div>
+                </div>
+              </div>
+            );
+          }
+
+          // -------------------------------------------------------------
+          // RENDER: Loading or Missing Product
+          // -------------------------------------------------------------
+          if (loadingProduct) {
+            return (
+              <div className="flex flex-col items-center justify-center min-h-screen p-4">
+                <div className="loader mb-4"></div>
+                <p className="text-slate-600 text-sm font-medium">Loading product {productId}...</p>
+              </div>
+            );
+          }
+
+          if (productError || !productId) {
+            return (
+              <div className="max-w-xl mx-auto mt-16 p-8 bg-white rounded-2xl shadow-lg border border-red-200 text-center">
+                <div className="w-12 h-12 bg-red-100 text-red-600 rounded-full flex items-center justify-center mx-auto mb-4">
+                  <svg className="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z"/></svg>
+                </div>
+                <h2 className="text-xl font-bold text-slate-800 mb-2">Product Not Found</h2>
+                <p className="text-sm text-slate-600 mb-6">{productError || "No product ID was provided in the URL."}</p>
+                <div className="flex justify-center gap-3">
+                  <a href="./admin.html" className="px-5 py-2.5 bg-pink-600 hover:bg-pink-700 text-white font-bold text-sm rounded-xl transition-all">
+                    Return to Admin Dashboard
+                  </a>
+                  <button onClick={() => window.close()} className="px-5 py-2.5 bg-slate-200 hover:bg-slate-300 text-slate-700 font-bold text-sm rounded-xl transition-all">
+                    Close Window
+                  </button>
+                </div>
+              </div>
+            );
+          }
+
+          // -------------------------------------------------------------
+          // RENDER: Product Editor Main Screen
+          // -------------------------------------------------------------
+          return (
+            <div className="min-h-screen flex flex-col bg-slate-50">
+              {/* Header Bar */}
+              <header className="sticky top-0 bg-white/95 backdrop-blur-md border-b border-slate-200 px-6 py-4 z-30 shadow-sm">
+                <div className="max-w-5xl mx-auto flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="flex items-center gap-3">
+                    <div className="w-10 h-10 rounded-xl bg-pink-500 text-white flex items-center justify-center font-bold text-lg">
+                      🐾
+                    </div>
+                    <div>
+                      <div className="flex items-center gap-2">
+                        <h1 className="text-lg font-bold text-slate-800 line-clamp-1">{formData.name || 'Edit Product'}</h1>
+                        <span className="px-2.5 py-0.5 rounded-full text-xs font-mono font-bold bg-slate-100 text-slate-600 border border-slate-200">
+                          {productId}
+                        </span>
+                        {isDirty && (
+                          <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-amber-100 text-amber-800 border border-amber-300 animate-pulse">
+                            Unsaved Changes
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-xs text-slate-500">Pawtectora Production Product Editor • Separate Window</p>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-3">
+                    <a
+                      href="./admin.html"
+                      className="px-4 py-2 border border-slate-200 hover:bg-slate-100 text-slate-700 text-xs font-bold rounded-xl transition-all"
+                    >
+                      ← Back to Dashboard
+                    </a>
+                    <button
+                      type="button"
+                      onClick={() => window.close()}
+                      className="px-3 py-2 text-slate-400 hover:text-slate-600 text-xs font-semibold"
+                      title="Close Editor"
+                    >
+                      Close Window
+                    </button>
+                  </div>
+                </div>
+              </header>
+
+              {/* Notice Banner */}
+              {notice && (
+                <div className={`p-4 text-sm font-semibold text-center border-b ${
+                  notice.type === 'success' ? 'bg-emerald-50 text-emerald-800 border-emerald-200' :
+                  notice.type === 'error' ? 'bg-red-50 text-red-800 border-red-200' :
+                  'bg-blue-50 text-blue-800 border-blue-200'
+                }`}>
+                  <div className="max-w-5xl mx-auto flex items-center justify-center gap-2">
+                    <span>{notice.text}</span>
+                    <button onClick={() => setNotice(null)} className="ml-2 text-slate-400 hover:text-slate-600 text-xs">✕</button>
+                  </div>
+                </div>
+              )}
+
+              {/* Editor Form Body */}
+              <main className="flex-1 max-w-5xl w-full mx-auto p-6">
+                <form onSubmit={handleSave} className="space-y-6">
+                  <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+                    
+                    {/* Left & Middle Column: Core Product Details */}
+                    <div className="lg:col-span-2 space-y-6">
+                      
+                      {/* Basic Info Card */}
+                      <div className="bg-white rounded-2xl p-6 shadow-sm border border-slate-200 space-y-4">
+                        <h2 className="text-sm font-bold uppercase tracking-wider text-slate-500 border-b border-slate-100 pb-2">
+                          1. Product Identification & Details
+                        </h2>
+
+                        <div>
+                          <label className="block text-xs font-bold uppercase text-slate-600 mb-1">
+                            Product Name *
+                          </label>
+                          <input
+                            type="text"
+                            required
+                            value={formData.name}
+                            onChange={(e) => handleChange('name', e.target.value)}
+                            placeholder="e.g. Premium Chicken & Salmon Dry Dog Food"
+                            className="w-full px-4 py-2.5 bg-slate-50 border border-slate-200 rounded-xl focus:ring-2 focus:ring-pink-500 outline-none text-slate-800 text-sm font-medium"
+                          />
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                          <div>
+                            <label className="block text-xs font-bold uppercase text-slate-600 mb-1">
+                              Product ID (SKU)
+                            </label>
+                            <input
+                              type="text"
+                              disabled
+                              value={productId}
+                              className="w-full px-4 py-2.5 bg-slate-100 border border-slate-200 rounded-xl text-slate-500 font-mono text-xs cursor-not-allowed"
+                            />
+                            <p className="text-[10px] text-slate-400 mt-1">Product IDs are immutable in Cloud Firestore.</p>
+                          </div>
+
+                          <div>
+                            <label className="block text-xs font-bold uppercase text-slate-600 mb-1">
+                              Category *
+                            </label>
+                            <select
+                              value={formData.category}
+                              onChange={(e) => handleChange('category', e.target.value)}
+                              className="w-full px-4 py-2.5 bg-slate-50 border border-slate-200 rounded-xl focus:ring-2 focus:ring-pink-500 outline-none text-slate-800 text-sm font-medium"
+                            >
+                              <option value="Food">Food</option>
+                              <option value="Essentials">Essentials</option>
+                              <option value="Toys">Toys</option>
+                              <option value="Grooming">Grooming</option>
+                            </select>
+                          </div>
+                        </div>
+
+                        <div>
+                          <label className="block text-xs font-bold uppercase text-slate-600 mb-1">
+                            Description
+                          </label>
+                          <textarea
+                            rows="4"
+                            value={formData.description}
+                            onChange={(e) => handleChange('description', e.target.value)}
+                            placeholder="Detailed product description, benefits, ingredients, or usage instructions..."
+                            className="w-full px-4 py-2.5 bg-slate-50 border border-slate-200 rounded-xl focus:ring-2 focus:ring-pink-500 outline-none text-slate-800 text-sm leading-relaxed"
+                          />
+                        </div>
+
+                        <div>
+                          <label className="block text-xs font-bold uppercase text-slate-600 mb-1">
+                            Available Colours / Variants (e.g. Belts & Harnesses)
+                          </label>
+                          <input
+                            type="text"
+                            value={formData.colours}
+                            onChange={(e) => handleChange('colours', e.target.value)}
+                            placeholder="e.g. Pink, Red, Blue, Black (comma-separated)"
+                            className="w-full px-4 py-2.5 bg-slate-50 border border-slate-200 rounded-xl focus:ring-2 focus:ring-pink-500 outline-none text-slate-800 text-sm font-medium"
+                          />
+                          <p className="text-[10px] text-slate-400 mt-1">
+                            Comma-separated list of colours for collars, harnesses, or belts. Customers must choose one before purchasing.
+                          </p>
+                          <div className="flex flex-wrap items-center gap-1.5 mt-2">
+                            <span className="text-[11px] font-bold text-slate-500 mr-1">Quick Select:</span>
+                            {['Pink', 'Red', 'Blue', 'Black', 'Green', 'Purple', 'Orange', 'Yellow', 'Brown'].map(preset => {
+                              const activeColours = (formData.colours || '').split(',').map(c => c.trim()).filter(Boolean);
+                              const isIncluded = activeColours.some(c => c.toLowerCase() === preset.toLowerCase());
+                              return (
+                                <button
+                                  key={preset}
+                                  type="button"
+                                  onClick={() => {
+                                    let next;
+                                    if (isIncluded) {
+                                      next = activeColours.filter(c => c.toLowerCase() !== preset.toLowerCase());
+                                    } else {
+                                      next = [...activeColours, preset];
+                                    }
+                                    handleChange('colours', next.join(', '));
+                                  }}
+                                  className={`px-2 py-0.5 text-xs font-semibold rounded-lg border transition-all ${
+                                    isIncluded
+                                      ? "bg-pink-600 text-white border-pink-600 shadow-2xs"
+                                      : "bg-white text-slate-600 border-slate-200 hover:border-pink-300 hover:bg-pink-50/50"
+                                  }`}
+                                >
+                                  {isIncluded ? '✓ ' : '+ '}{preset}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Pricing & Inventory Card */}
+                      <div className="bg-white rounded-2xl p-6 shadow-sm border border-slate-200 space-y-4">
+                        <h2 className="text-sm font-bold uppercase tracking-wider text-slate-500 border-b border-slate-100 pb-2">
+                          2. Pricing & Inventory Controls
+                        </h2>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                          <div>
+                            <label className="block text-xs font-bold uppercase text-slate-600 mb-1">
+                              Public Selling Price (Rs.) *
+                            </label>
+                            <input
+                              type="number"
+                              step="any"
+                              required
+                              value={formData.price}
+                              onChange={(e) => handleChange('price', e.target.value)}
+                              placeholder="3450"
+                              className="w-full px-4 py-2.5 bg-slate-50 border border-slate-200 rounded-xl focus:ring-2 focus:ring-pink-500 outline-none text-slate-800 text-sm font-bold text-pink-600"
+                            />
+                            <p className="text-[10px] text-slate-400 mt-1">Displayed to public customers.</p>
+                          </div>
+
+                          <div>
+                            <label className="block text-xs font-bold uppercase text-slate-600 mb-1">
+                              Private Cost Price (Rs.) *
+                            </label>
+                            <input
+                              type="number"
+                              step="any"
+                              required
+                              value={formData.cost}
+                              onChange={(e) => handleChange('cost', e.target.value)}
+                              placeholder="2100"
+                              className="w-full px-4 py-2.5 bg-slate-50 border border-slate-200 rounded-xl focus:ring-2 focus:ring-pink-500 outline-none text-slate-800 text-sm font-medium"
+                            />
+                            <p className="text-[10px] text-amber-600 mt-1 font-medium">Confidential: Admin eyes only.</p>
+                          </div>
+
+                          <div>
+                            <label className="block text-xs font-bold uppercase text-slate-600 mb-1">
+                              Available Stock *
+                            </label>
+                            <input
+                              type="number"
+                              step="1"
+                              required
+                              value={formData.stock}
+                              onChange={(e) => handleChange('stock', e.target.value)}
+                              placeholder="15"
+                              className="w-full px-4 py-2.5 bg-slate-50 border border-slate-200 rounded-xl focus:ring-2 focus:ring-pink-500 outline-none text-slate-800 text-sm font-bold"
+                            />
+                            <p className="text-[10px] text-slate-400 mt-1">
+                              {parseInt(formData.stock, 10) === 0 ? "Out of stock badge will show." : `${formData.stock} units in inventory.`}
+                            </p>
+                          </div>
+                        </div>
+
+                        {/* Profit Margin Preview */}
+                        {parseFloat(formData.price) > 0 && parseFloat(formData.cost) >= 0 && (
+                          <div className="bg-slate-50 p-3 rounded-xl flex items-center justify-between text-xs text-slate-600 border border-slate-100">
+                            <span>Estimated Gross Profit per Unit:</span>
+                            <span className="font-bold text-emerald-600">
+                              {formatCurrency(parseFloat(formData.price) - parseFloat(formData.cost))}
+                              {" "}
+                              ({(((parseFloat(formData.price) - parseFloat(formData.cost)) / parseFloat(formData.price)) * 100).toFixed(1)}% margin)
+                            </span>
+                          </div>
+                        )}
+                      </div>
+
+                    </div>
+
+                    {/* Right Column: Image, Publishing & Status */}
+                    <div className="space-y-6">
+                      
+                      {/* Image Preview & Upload Card */}
+                      <div className="bg-white rounded-2xl p-6 shadow-sm border border-slate-200 space-y-4">
+                        <h2 className="text-sm font-bold uppercase tracking-wider text-slate-500 border-b border-slate-100 pb-2">
+                          3. Product Image Asset
+                        </h2>
+
+                        {/* Image Preview */}
+                        <div className="aspect-square bg-slate-50 rounded-xl overflow-hidden border border-slate-200 flex items-center justify-center relative group">
+                          <img
+                            src={resolveImage(formData.image)}
+                            alt={formData.name}
+                            className={`w-full h-full ${isBrandLogo(formData.image) ? 'object-contain p-6 bg-pink-50/40' : 'object-cover'}`}
+                            onError={(e) => { 
+                              e.currentTarget.onerror = null; 
+                              e.currentTarget.src = './assets/logo.png'; 
+                              e.currentTarget.className = 'w-full h-full object-contain p-6 bg-pink-50/40';
+                            }}
+                          />
+                          {isBrandLogo(formData.image) && (
+                            <div className="absolute bottom-2 left-2 right-2 bg-slate-900/80 backdrop-blur-xs text-white text-[11px] p-1.5 rounded-lg text-center font-medium">
+                              Brand Logo Fallback Active
+                            </div>
+                          )}
+                        </div>
+
+                        {/* Upload Controls */}
+                        <div className="space-y-2">
+                          <label className="block text-xs font-bold text-slate-700">
+                            Upload Genuine Product Photo:
+                          </label>
+                          <input
+                            type="file"
+                            accept="image/*"
+                            disabled={uploadingImage}
+                            onChange={handleImageUpload}
+                            className="block w-full text-xs text-slate-500 file:mr-3 file:py-2 file:px-3 file:rounded-xl file:border-0 file:text-xs file:font-bold file:bg-pink-50 file:text-pink-700 hover:file:bg-pink-100 cursor-pointer disabled:opacity-50"
+                          />
+                          {uploadProgress && (
+                            <p className="text-xs text-pink-600 font-semibold animate-pulse">{uploadProgress}</p>
+                          )}
+                        </div>
+
+                        {/* Quick Logo Fallback Reset */}
+                        <div className="pt-2 border-t border-slate-100">
+                          <button
+                            type="button"
+                            onClick={() => handleChange('image', './assets/logo.png')}
+                            className="w-full py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs rounded-xl transition-all"
+                          >
+                            Reset to Brand Logo Fallback
+                          </button>
+                        </div>
+
+                        {/* Image URL Manual Override */}
+                        <div>
+                          <label className="block text-[11px] font-semibold text-slate-400 mb-1">
+                            Direct Image URL / Path:
+                          </label>
+                          <input
+                            type="text"
+                            value={formData.image}
+                            onChange={(e) => handleChange('image', e.target.value)}
+                            className="w-full px-3 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-[11px] font-mono text-slate-600 outline-none"
+                          />
+                        </div>
+                      </div>
+
+                      {/* Publication & Status Card */}
+                      <div className="bg-white rounded-2xl p-6 shadow-sm border border-slate-200 space-y-4">
+                        <h2 className="text-sm font-bold uppercase tracking-wider text-slate-500 border-b border-slate-100 pb-2">
+                          4. Publication & Approval Flags
+                        </h2>
+
+                        {/* Published Toggle */}
+                        <label className="flex items-start gap-3 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={formData.published}
+                            onChange={(e) => handleChange('published', e.target.checked)}
+                            className="w-5 h-5 mt-0.5 text-pink-600 rounded border-slate-300 focus:ring-pink-500"
+                          />
+                          <div>
+                            <span className="text-sm font-bold text-slate-800">Published to Storefront</span>
+                            <p className="text-xs text-slate-500 mt-0.5">
+                              When enabled, product appears in public catalogue sync.
+                            </p>
+                          </div>
+                        </label>
+
+                        {/* Image Approved Toggle */}
+                        <label className="flex items-start gap-3 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={formData.imageApproved}
+                            disabled={isBrandLogo(formData.image)}
+                            onChange={(e) => handleChange('imageApproved', e.target.checked)}
+                            className="w-5 h-5 mt-0.5 text-pink-600 rounded border-slate-300 focus:ring-pink-500 disabled:opacity-40"
+                          />
+                          <div>
+                            <span className="text-sm font-bold text-slate-800">Genuine Photo Verified</span>
+                            <p className="text-xs text-slate-500 mt-0.5">
+                              {isBrandLogo(formData.image)
+                                ? "Disabled for brand logo fallback (always false)."
+                                : "Check only if genuine photography is uploaded."}
+                            </p>
+                          </div>
+                        </label>
+
+                        {/* Archived Toggle */}
+                        <label className="flex items-start gap-3 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={formData.archived}
+                            onChange={(e) => handleChange('archived', e.target.checked)}
+                            className="w-5 h-5 mt-0.5 text-red-600 rounded border-slate-300 focus:ring-red-500"
+                          />
+                          <div>
+                            <span className="text-sm font-bold text-red-700">Archived (Deactivated)</span>
+                            <p className="text-xs text-slate-500 mt-0.5">
+                              Archived products cannot be purchased by customers.
+                            </p>
+                          </div>
+                        </label>
+
+                      </div>
+
+                      {/* Primary Actions */}
+                      <div className="space-y-3 pt-2">
+                        <button
+                          type="submit"
+                          disabled={isSaving}
+                          className="w-full py-3.5 bg-pink-600 hover:bg-pink-700 disabled:bg-slate-300 text-white font-bold rounded-xl text-sm transition-all shadow-lg hover:shadow-pink-200 flex items-center justify-center gap-2"
+                        >
+                          {isSaving ? (
+                            <>
+                              <div className="loader w-4 h-4 border-2 border-white/30 border-t-white"></div>
+                              <span>Saving to Backend...</span>
+                            </>
+                          ) : (
+                            <span>Save Product Changes</span>
+                          )}
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (isDirty && !confirm("Discard unsaved changes?")) return;
+                            window.location.reload();
+                          }}
+                          className="w-full py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold rounded-xl text-xs transition-all"
+                        >
+                          Reset Form
+                        </button>
+                      </div>
+
+                    </div>
+
+                  </div>
+                </form>
+              </main>
+
+              {/* Footer */}
+              <footer className="bg-white border-t border-slate-200 py-4 px-6 text-center text-xs text-slate-400">
+                Pawtectora Admin System • Target Project: <span className="font-mono text-slate-600">{firebaseConfig.projectId}</span>
+              </footer>
+            </div>
+          );
+        }
+
+        const root = createRoot(document.getElementById('root'));
+        root.render(<ProductEditorApp />);
+    </script>
+</body>
+</html>

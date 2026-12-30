@@ -1,0 +1,10 @@
+{
+  "name": "pawtectora-local-dev",
+  "private": true,
+  "scripts": {
+    "test": "npm --prefix functions test",
+    "emulators": "npm --prefix functions run emulators",
+    "setup:local-admin": "node scripts/setup-local-admin.js",
+    "catalogue:dry-run": "node scripts/dry-run-public-catalogue-sync.js"
+  }
+}

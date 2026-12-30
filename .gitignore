@@ -1,0 +1,31 @@
+# Dependencies
+node_modules/
+functions/node_modules/
+
+# Firebase & debug logs
+.firebase/
+firebase-debug.log
+firebase-debug.*.log
+firestore-debug.log
+ui-debug.log
+pubsub-debug.log
+database-debug.log
+*.log
+
+# Environment variables & credentials
+.env
+.env.*
+*.pem
+*.key
+service-account*.json
+*firebase-adminsdk*.json
+
+# Local backups & generated staging archives
+backups/
+*.zip
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

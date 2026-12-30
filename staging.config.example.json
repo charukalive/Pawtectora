@@ -1,0 +1,8 @@
+{
+  "projectId": "<staging-project-id>",
+  "authDomain": "<staging-project-id>.firebaseapp.com",
+  "storageBucket": "<staging-project-id>.firebasestorage.app",
+  "messagingSenderId": "<staging-messaging-sender-id>",
+  "appId": "<staging-web-app-id>",
+  "functionsRegion": "us-central1"
+}

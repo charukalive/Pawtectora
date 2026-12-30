@@ -1,0 +1,185 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Local Pawtectora product image review gallery">
+  <title>Pawtectora | Product Image Review</title>
+  <style>
+    :root { --ink:#2d2630; --muted:#746875; --pink:#c94e7c; --pink-dark:#812f54; --pink-pale:#fff3f7; --line:#ead6df; --green:#19704a; --amber:#9a6414; }
+    * { box-sizing:border-box; }
+    body { margin:0; color:var(--ink); background:linear-gradient(135deg,#fff8f3,#fff0f6); font:14px/1.5 Arial,sans-serif; }
+    header { padding:34px 22px 26px; background:#fffaf8; border-bottom:1px solid var(--line); }
+    .header-inner, main { width:min(1180px,calc(100% - 32px)); margin:auto; }
+    .eyebrow { margin:0 0 6px; color:var(--pink); font-size:11px; font-weight:800; letter-spacing:.16em; text-transform:uppercase; }
+    h1 { margin:0; color:var(--pink-dark); font:700 clamp(28px,5vw,48px)/1.05 Georgia,serif; }
+    .intro { max-width:750px; margin:14px 0 0; color:var(--muted); }
+    .notice { margin-top:18px; padding:12px 14px; border:1px solid #e8bbc9; border-radius:10px; color:#733049; background:#fff1f5; }
+    main { padding:22px 0 52px; }
+    .toolbar { position:sticky; top:0; z-index:3; display:flex; flex-wrap:wrap; gap:10px; align-items:center; padding:12px; margin-bottom:20px; background:rgba(255,250,248,.94); border:1px solid var(--line); border-radius:12px; backdrop-filter:blur(8px); }
+    input, select, button { font:inherit; }
+    input[type="search"], select, input[type="url"] { min-height:40px; padding:8px 10px; border:1px solid #d9c0cb; border-radius:8px; color:var(--ink); background:#fff; }
+    input[type="search"] { flex:1 1 240px; }
+    button { min-height:40px; padding:8px 13px; border:1px solid #d9c0cb; border-radius:8px; color:var(--pink-dark); background:#fff; cursor:pointer; font-weight:700; }
+    button:hover { background:var(--pink-pale); }
+    button.primary { color:#fff; border-color:var(--pink); background:var(--pink); }
+    .summary { display:flex; flex-wrap:wrap; gap:10px; margin-bottom:18px; }
+    .stat { min-width:145px; padding:12px 14px; border:1px solid var(--line); border-radius:10px; background:rgba(255,255,255,.75); }
+    .stat strong { display:block; color:var(--pink-dark); font-size:22px; }
+    .stat span { color:var(--muted); font-size:12px; }
+    .grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(310px,1fr)); gap:16px; }
+    .card { overflow:hidden; border:1px solid var(--line); border-radius:14px; background:#fff; box-shadow:0 8px 24px rgba(129,47,84,.07); }
+    .card-head { display:flex; justify-content:space-between; gap:12px; padding:15px 16px 10px; }
+    .card h2 { margin:0; color:var(--pink-dark); font-size:16px; line-height:1.25; }
+    .id { margin-top:3px; color:#967d89; font:12px Consolas,monospace; }
+    .badge { flex:none; height:max-content; padding:4px 7px; border-radius:999px; color:var(--amber); background:#fff4dc; font-size:10px; font-weight:800; letter-spacing:.04em; text-transform:uppercase; }
+    .badge.approved { color:var(--green); background:#e6f6ed; }
+    .preview { display:grid; place-items:center; min-height:150px; margin:0 16px; border:1px dashed #e0bdca; border-radius:10px; color:#a38391; background:var(--pink-pale); }
+    .preview img { display:block; width:100%; height:150px; object-fit:contain; border-radius:9px; }
+    .meta { display:grid; grid-template-columns:repeat(3,1fr); gap:8px; padding:13px 16px 4px; }
+    .meta div { min-width:0; }
+    .meta b { display:block; color:#a18490; font-size:10px; text-transform:uppercase; }
+    .meta span { display:block; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+    .variant { padding:3px 16px 10px; color:var(--muted); font-size:12px; }
+    .controls { display:grid; gap:8px; padding:12px 16px 16px; border-top:1px solid #f1e5e9; }
+    .controls label { color:var(--muted); font-size:12px; font-weight:700; }
+    .file { width:100%; padding:7px; border:1px solid #d9c0cb; border-radius:8px; background:#fff; font-size:12px; }
+    .source-row { display:flex; gap:8px; }
+    .source-row input { min-width:0; flex:1; }
+    .source-row button { white-space:nowrap; }
+    .confirm { display:flex; gap:8px; align-items:flex-start; color:var(--muted); font-size:12px; font-weight:400 !important; }
+    .confirm input { margin-top:3px; }
+    .actions { display:flex; gap:8px; }
+    .actions button { flex:1; }
+    .empty { padding:36px; color:var(--muted); text-align:center; }
+    footer { padding:20px; color:#987985; text-align:center; font-size:12px; }
+    @media (max-width:620px) { .header-inner, main { width:min(100% - 22px,1180px); } .toolbar { position:static; } .grid { grid-template-columns:1fr; } .source-row { flex-direction:column; } }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="header-inner">
+      <p class="eyebrow">Pawtectora / local review only</p>
+      <h1>Genuine product image review</h1>
+      <p class="intro">Every current catalogue image is intentionally marked <strong>PLACEHOLDER - REPLACE</strong>. Add a genuine product photo or supplier reference, verify the exact product variant manually, and export decisions locally. Nothing here writes to Firebase, Storage, or production.</p>
+      <div class="notice">Do not treat suggestions, supplier URLs, or existing assets as genuine product photographs. Approval is manual and must preserve the product's brand, model, colour, and size.</div>
+    </div>
+  </header>
+  <main>
+    <section class="toolbar" aria-label="Review controls">
+      <input id="search" type="search" placeholder="Search product ID or name">
+      <select id="filter"><option value="all">All products</option><option value="needs-photo">Needs genuine photo</option><option value="unverified">Supplier/photo awaiting verification</option><option value="approved">Manually approved</option></select>
+      <button id="export" class="primary" type="button">Download decisions JSON</button>
+      <button id="reset" type="button">Reset local decisions</button>
+    </section>
+    <section id="summary" class="summary" aria-live="polite"></section>
+    <section id="gallery" class="grid" aria-live="polite"></section>
+  </main>
+  <footer>Local review artifact. No automatic image matching or catalogue assignment is performed.</footer>
+  <script>
+    const DATA_URL = './product-image-review-data.json';
+    const DECISIONS_URL = './product-image-decisions.json';
+    const PLACEHOLDER = 'PLACEHOLDER - REPLACE';
+    let products = [];
+    let decisions = {};
+
+    const escapeHtml = (value) => String(value ?? '').replace(/[&<>'"]/g, (character) => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', "'":'&#39;', '"':'&quot;' }[character]));
+    const decisionFor = (id) => decisions[id] || { status: 'needs-photo', localPhotoName: '', supplierUrl: '', notes: '' };
+    const saveLocal = () => localStorage.setItem('pawtectora-image-decisions', JSON.stringify({ schemaVersion: 1, decisions }));
+    const statusLabel = (decision) => decision.status === 'approved' ? 'Manually approved' : decision.status === 'unverified' ? 'Unverified suggestion' : 'Needs genuine photo';
+
+    function updateDecision(id, patch) {
+      decisions[id] = { ...decisionFor(id), ...patch };
+      saveLocal();
+      render();
+    }
+
+    function renderSummary(visible) {
+      const approved = products.filter((product) => decisionFor(product.id).status === 'approved').length;
+      const unverified = products.filter((product) => decisionFor(product.id).status === 'unverified').length;
+      const needs = products.length - approved - unverified;
+      document.querySelector('#summary').innerHTML = `
+        <div class="stat"><strong>${products.length}</strong><span>Total products reviewed</span></div>
+        <div class="stat"><strong>${needs}</strong><span>Still needing genuine photos</span></div>
+        <div class="stat"><strong>${unverified}</strong><span>Supplier/photos unverified</span></div>
+        <div class="stat"><strong>${approved}</strong><span>Verified and manually approved</span></div>
+        <div class="stat"><strong>${visible}</strong><span>Currently shown</span></div>`;
+    }
+
+    function render() {
+      const query = document.querySelector('#search').value.trim().toLowerCase();
+      const filter = document.querySelector('#filter').value;
+      const visibleProducts = products.filter((product) => {
+        const decision = decisionFor(product.id);
+        const matchesQuery = !query || `${product.id} ${product.name} ${product.variant}`.toLowerCase().includes(query);
+        const matchesFilter = filter === 'all' || filter === 'needs-photo' && decision.status === 'needs-photo' || filter === 'unverified' && decision.status === 'unverified' || filter === 'approved' && decision.status === 'approved';
+        return matchesQuery && matchesFilter;
+      });
+      renderSummary(visibleProducts.length);
+      document.querySelector('#gallery').innerHTML = visibleProducts.length ? visibleProducts.map(renderCard).join('') : '<div class="empty">No products match this filter.</div>';
+      bindCards();
+    }
+
+    function renderCard(product) {
+      const decision = decisionFor(product.id);
+      const preview = decision.previewUrl ? `<img src="${escapeHtml(decision.previewUrl)}" alt="Unverified candidate for ${escapeHtml(product.name)}">` : `<span>${PLACEHOLDER}</span>`;
+      return `<article class="card" data-id="${escapeHtml(product.id)}">
+        <div class="card-head"><div><h2>${escapeHtml(product.name)}</h2><div class="id">${escapeHtml(product.id)}</div></div><span class="badge ${decision.status === 'approved' ? 'approved' : ''}">${escapeHtml(statusLabel(decision))}</span></div>
+        <div class="preview">${preview}</div>
+        <div class="meta"><div><b>Price</b><span>Rs. ${escapeHtml(product.priceLkr)}</span></div><div><b>Stock</b><span>${escapeHtml(product.stock)}</span></div><div><b>Category</b><span>${escapeHtml(product.category)}</span></div></div>
+        <div class="variant"><strong>Variant / colour / size:</strong> ${escapeHtml(product.variant || 'Not specified in source name')}</div>
+        <div class="controls">
+          <label>Attach genuine photo</label>
+          <input class="file" data-action="photo" type="file" accept="image/*">
+          <label>Supplier actual image URL (unverified)</label>
+          <div class="source-row"><input data-action="url" type="url" placeholder="https://supplier.example/photo.jpg" value="${escapeHtml(decision.supplierUrl)}"><button data-action="suggest" type="button">Suggest</button></div>
+          <label class="confirm"><input data-action="verified" type="checkbox" ${decision.verified ? 'checked' : ''}> I manually verified that this image matches the exact product, variant, colour, size, and brand.</label>
+          <label>Review notes</label><input data-action="notes" type="text" value="${escapeHtml(decision.notes)}" placeholder="Source, model, or verification note">
+          <div class="actions"><button data-action="save" type="button">Save local decision</button><button data-action="approve" class="primary" type="button">Approve image</button></div>
+        </div>
+      </article>`;
+    }
+
+    function bindCards() {
+      document.querySelectorAll('.card').forEach((card) => {
+        const id = card.dataset.id;
+        const file = card.querySelector('[data-action="photo"]');
+        const url = card.querySelector('[data-action="url"]');
+        const verified = card.querySelector('[data-action="verified"]');
+        const notes = card.querySelector('[data-action="notes"]');
+        const save = () => updateDecision(id, { supplierUrl: url.value.trim(), verified: verified.checked, notes: notes.value.trim() });
+        file.addEventListener('change', () => {
+          const selected = file.files && file.files[0];
+          if (!selected) return;
+          const previewUrl = URL.createObjectURL(selected);
+          updateDecision(id, { localPhotoName: selected.name, previewUrl, status: 'unverified', verified: false });
+        });
+        card.querySelector('[data-action="suggest"]').addEventListener('click', () => updateDecision(id, { supplierUrl: url.value.trim(), status: url.value.trim() ? 'unverified' : 'needs-photo', verified: false }));
+        card.querySelector('[data-action="save"]').addEventListener('click', save);
+        card.querySelector('[data-action="approve"]').addEventListener('click', () => {
+          save();
+          const current = decisionFor(id);
+          if ((!current.localPhotoName && !current.supplierUrl) || !verified.checked) {
+            alert('Attach a photo or enter a supplier URL, then manually verify the exact product match before approval.');
+            return;
+          }
+          updateDecision(id, { status: 'approved', verified: true, supplierUrl: url.value.trim(), notes: notes.value.trim() });
+        });
+      });
+    }
+
+    document.querySelector('#search').addEventListener('input', render);
+    document.querySelector('#filter').addEventListener('change', render);
+    document.querySelector('#reset').addEventListener('click', () => { if (confirm('Reset only local image decisions?')) { decisions = {}; saveLocal(); render(); } });
+    document.querySelector('#export').addEventListener('click', () => {
+      const payload = { schemaVersion: 1, source: DATA_URL, exportedAt: new Date().toISOString(), decisions };
+      const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+      const link = document.createElement('a'); link.href = URL.createObjectURL(blob); link.download = 'product-image-decisions.json'; link.click(); URL.revokeObjectURL(link.href);
+    });
+
+    Promise.all([fetch(DATA_URL).then((response) => response.json()), fetch(DECISIONS_URL).then((response) => response.json()).catch(() => ({ decisions: {} }))])
+      .then(([data, saved]) => { products = data; decisions = JSON.parse(localStorage.getItem('pawtectora-image-decisions') || JSON.stringify(saved.decisions || {})); render(); })
+      .catch((error) => { document.querySelector('#gallery').innerHTML = `<div class="empty">Could not load local review data. Open this gallery through a local web server from the project root.</div>`; console.error(error); });
+  </script>
+</body>
+</html>
