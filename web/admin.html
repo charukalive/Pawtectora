@@ -541,6 +541,7 @@
               const result = await callAdminFunction('createAdminOrder', {
                 customerName: newOrderData.customerName,
                 phone: newOrderData.phone,
+                email: newOrderData.customerEmail,
                 customerEmail: newOrderData.customerEmail,
                 city: newOrderData.city,
                 address: newOrderData.address || 'Delivery address',
