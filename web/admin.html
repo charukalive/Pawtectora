@@ -363,16 +363,36 @@
         const adminItemsSignature = (items) => (Array.isArray(items) ? items : [])
           .map(i => [i.productId, String(i.selectedColour || i.colour || '').toLowerCase(), Number(i.qty || 0), Number(i.price ?? i.unitPrice ?? 0)].join('|'))
           .sort().join(';');
+        const ordersLookDuplicate = (order, candidate) => {
+          if (!order || !candidate) return false;
+          if ((order.orderId || order.id) && (order.orderId || order.id) === (candidate.orderId || candidate.id)) return false;
+          if (String(order.status || '').toLowerCase() === 'cancelled') return false;
+          if (String(candidate.status || '').toLowerCase() === 'cancelled') return false;
+          if (!canonicalPhone(candidate.phone) || canonicalPhone(order.phone) !== canonicalPhone(candidate.phone)) return false;
+          if (Math.abs(Number(order.total || 0) - Number(candidate.total || 0)) >= 0.01) return false;
+          return adminItemsSignature(order.items) === adminItemsSignature(candidate.items);
+        };
         const findDuplicateInOrders = (orders, candidate) => {
           const cutoff = Date.now() - 24 * 60 * 60 * 1000;
           return (orders || []).find(order => {
-            if (String(order.status || '').toLowerCase() === 'cancelled') return false;
-            if (canonicalPhone(order.phone) !== canonicalPhone(candidate.phone)) return false;
-            if (Math.abs(Number(order.total || 0) - Number(candidate.total || 0)) >= 0.01) return false;
-            if (adminItemsSignature(order.items) !== adminItemsSignature(candidate.items)) return false;
+            if (!ordersLookDuplicate(order, candidate)) return false;
             const created = getOrderDate(order) ? new Date(getOrderDate(order)).getTime() : 0;
             return !created || created >= cutoff;
           }) || null;
+        };
+        const possibleDuplicateForOrder = (order, orders) => {
+          const created = getOrderDate(order) ? new Date(getOrderDate(order)).getTime() : 0;
+          return (orders || []).find(other => {
+            if (!ordersLookDuplicate(other, order)) return false;
+            const otherCreated = getOrderDate(other) ? new Date(getOrderDate(other)).getTime() : 0;
+            if (!created || !otherCreated) return true;
+            return Math.abs(created - otherCreated) <= 24 * 60 * 60 * 1000;
+          }) || null;
+        };
+        const orderTimeLabel = (order) => {
+          const iso = getOrderDate(order);
+          if (!iso) return '';
+          return new Date(iso).toLocaleString('en-GB', { timeZone: 'Asia/Colombo', day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' });
         };
         const colomboDateString = (date = new Date()) => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Colombo', year: 'numeric', month: '2-digit', day: '2-digit' }).format(date);
         const orderColomboDate = (order) => {
@@ -658,6 +678,7 @@
                 deliveryCharge: Number(newOrderData.deliveryCharge || 0),
                 deliveryMethod: newOrderData.deliveryMethod || 'delivery',
                 overrideDuplicate: newOrderData.overrideDuplicate === true,
+                requestedOrderNumber: newOrderData.requestedOrderNumber || undefined,
                 discount: Number(newOrderData.discount || 0),
                 status: 'pending',
                 paymentStatus: 'unpaid',
@@ -672,12 +693,32 @@
               setCurrentView('dashboard');
             } catch (error) {
               console.error('Create order backend error:', error);
-              if (String(error?.message || '').includes('DUPLICATE_ORDER')) {
+              if (String(error?.message || '').includes('ORDER_NUMBER_TAKEN')) {
+                setNotice({ type: 'error', text: 'That order number is already used by another order. Choose a different number or leave it blank for auto.' });
+              } else if (String(error?.message || '').includes('DUPLICATE_ORDER')) {
                 setNotice(null);
                 setDuplicatePrompt({ data: newOrderData, orderLabel: '' });
               } else {
                 setNotice({ type: 'error', text: error?.message || 'Order creation was rejected by the backend.' });
               }
+            }
+          };
+
+          const handleBackfillOrderNumbers = async () => {
+            if (!user || !adminAuthorized) return;
+            const unnumbered = orders.filter(order => !Number(order.orderNumber || 0)).length;
+            if (!window.confirm(`Assign order numbers to ${unnumbered} old order${unnumbered === 1 ? '' : 's'} without a number? Oldest orders get the next numbers first. Existing numbers do not change.`)) return;
+            setNotice({ type: 'info', text: 'Assigning numbers to old orders...' });
+            try {
+              const result = await callAdminFunction('backfillOrderNumbers', {});
+              if (Number(result.assignedCount || 0) > 0) {
+                setNotice({ type: 'success', text: `Assigned order numbers ${result.firstOrderNumberLabel} to ${result.lastOrderNumberLabel} to ${result.assignedCount} old order${result.assignedCount === 1 ? '' : 's'}.` });
+              } else {
+                setNotice({ type: 'success', text: 'All orders already have order numbers.' });
+              }
+            } catch (error) {
+              console.error('Backfill order numbers error:', error);
+              setNotice({ type: 'error', text: error?.message || 'Assigning order numbers was rejected by the backend.' });
             }
           };
 
@@ -938,7 +979,7 @@
           const renderView = () => {
             switch (currentView) {
               case 'dashboard':
-                return <DashboardView orders={orders} products={products} onViewOrder={(order) => { setSelectedOrder(order); setCurrentView('order_details'); }} onNewOrder={() => setCurrentView('new_order')} />;
+                return <DashboardView orders={orders} products={products} onBackfillOrderNumbers={handleBackfillOrderNumbers} onViewOrder={(order) => { setSelectedOrder(order); setCurrentView('order_details'); }} onNewOrder={() => setCurrentView('new_order')} />;
               case 'order_details':
                 return <OrderDetailsView 
                          order={selectedOrder} 
@@ -982,7 +1023,7 @@
                   />
                 );
               default:
-                return <DashboardView orders={orders} products={products} onViewOrder={(order) => { setSelectedOrder(order); setCurrentView('order_details'); }} onNewOrder={() => setCurrentView('new_order')} />;
+                return <DashboardView orders={orders} products={products} onBackfillOrderNumbers={handleBackfillOrderNumbers} onViewOrder={(order) => { setSelectedOrder(order); setCurrentView('order_details'); }} onNewOrder={() => setCurrentView('new_order')} />;
             }
           };
 
@@ -1277,7 +1318,7 @@
           );
         }
 
-        function DashboardView({ orders, products, onViewOrder, onNewOrder }) {
+        function DashboardView({ orders, products, onViewOrder, onNewOrder, onBackfillOrderNumbers }) {
           const [searchTerm, setSearchTerm] = useState('');
           const [statusFilter, setStatusFilter] = useState('All');
           const [dateFilter, setDateFilter] = useState('');
@@ -1293,6 +1334,7 @@
           const lowStockProducts = products.filter(p => Number(p.stock || 0) <= 5)
             .sort((a, b) => Number(a.stock || 0) - Number(b.stock || 0));
           const lowStockCount = lowStockProducts.length;
+          const unnumberedOrdersCount = orders.filter(order => !Number(order.orderNumber || 0)).length;
 
           const filteredOrders = orders.filter(order => {
             const matchesSearch = orderMatchesSearch(order, searchTerm);
@@ -1331,6 +1373,15 @@
                   >
                     <ExternalLink size={18} /> <span>Open Webstore ↗</span>
                   </a>
+                  {unnumberedOrdersCount > 0 && (
+                    <button
+                      onClick={onBackfillOrderNumbers}
+                      className="bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-300 px-4 py-2 rounded-lg flex items-center justify-center gap-2 shadow-sm font-medium transition-colors text-sm w-full sm:w-auto"
+                      title="Give old orders without a number the next order numbers, oldest first"
+                    >
+                      <FileText size={18} /> <span>Assign numbers to old orders ({unnumberedOrdersCount})</span>
+                    </button>
+                  )}
                   <button 
                     onClick={onNewOrder} 
                     className="bg-pink-500 hover:bg-pink-600 text-white px-4 py-2 rounded-lg flex items-center justify-center gap-2 shadow-sm transition-colors w-full sm:w-auto font-medium text-sm"
@@ -1447,6 +1498,11 @@
                     }`}>
                       {statusLabel(order.status)}
                     </span>
+                    {possibleDuplicateForOrder(order, orders) && (
+                      <span className="text-xs px-2.5 py-0.5 rounded-lg font-semibold bg-amber-100 text-amber-800 border border-amber-300" title="Another order with the same phone, items and total exists within 24 hours">
+                        Possible duplicate
+                      </span>
+                    )}
                     {order.phone && (
                       <button
                         type="button"
@@ -1902,6 +1958,7 @@
           const [cart, setCart] = useState(initialOrder ? initialOrder.items : []);
           const [discount, setDiscount] = useState(initialOrder ? (initialOrder.discount || 0) : 0);
           const [duplicatePrompt, setDuplicatePrompt] = useState(null);
+          const [requestedOrderNumber, setRequestedOrderNumber] = useState('');
           
           // Item search & filtering in App
           const [searchTerm, setSearchTerm] = useState('');
@@ -1963,6 +2020,12 @@
           const isPickup = /store pickup/i.test(address || '') || initialOrder?.deliveryMethod === 'pickup';
           const deliveryCharge = isPickup || subtotal >= FREE_DELIVERY_THRESHOLD ? 0 : DELIVERY_FEE;
           const total = subtotal - Number(discount || 0) + deliveryCharge;
+          const liveDuplicate = !initialOrder && phone.trim() && cart.length > 0
+            ? findDuplicateInOrders(orders, { phone, items: cart, total })
+            : null;
+          const requestedNumberTaken = !initialOrder && requestedOrderNumber.trim()
+            ? (orders || []).find(order => Number(order.orderNumber || 0) === Number(requestedOrderNumber))
+            : null;
 
           const buildOrderData = (overrideDuplicate) => ({
             customerName,
@@ -1977,6 +2040,7 @@
             deliveryCharge,
             deliveryMethod: isPickup ? 'pickup' : 'delivery',
             overrideDuplicate: overrideDuplicate === true,
+            requestedOrderNumber: !initialOrder && requestedOrderNumber.trim() ? requestedOrderNumber.trim() : undefined,
             total
           });
 
@@ -2082,6 +2146,25 @@
                 
                 <form id="new-order-form" onSubmit={handleSubmit} className="space-y-4 mb-6">
                   <div>
+                    <label className="block text-sm font-medium text-slate-700 mb-1">Order Number</label>
+                    {initialOrder ? (
+                      <>
+                        <input type="text" readOnly value={initialOrder.orderNumberLabel || (initialOrder.orderNumber ? String(initialOrder.orderNumber).padStart(4, '0') : 'Not assigned yet')} className="w-full p-2 border border-pink-100 bg-pink-50/50 rounded-lg text-slate-700 font-semibold" />
+                        <p className="text-xs text-slate-400 mt-1">Order number cannot be changed after creation.</p>
+                      </>
+                    ) : (
+                      <>
+                        <input type="text" inputMode="numeric" value={requestedOrderNumber} onChange={e => setRequestedOrderNumber(e.target.value.replace(/\D+/g, '').slice(0, 6))} className="w-full p-2 border border-pink-200 rounded-lg focus:ring-2 focus:ring-pink-500 outline-none" placeholder="Auto, e.g. 0001" />
+                        <p className="text-xs text-slate-400 mt-1">Leave blank and the next number is assigned automatically. Type a number only if this order must use that exact number.</p>
+                        {requestedNumberTaken && (
+                          <p className="mt-2 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs font-medium text-red-700">
+                            Order number {orderLabel(requestedNumberTaken)} is already used. Choose a different number or leave it blank for auto.
+                          </p>
+                        )}
+                      </>
+                    )}
+                  </div>
+                  <div>
                     <label className="block text-sm font-medium text-slate-700 mb-1">Customer Name *</label>
                     <input required type="text" value={customerName} onChange={e => setCustomerName(e.target.value)} className="w-full p-2 border border-pink-200 rounded-lg focus:ring-2 focus:ring-pink-500 outline-none" placeholder="e.g. Nimal Fernando" />
                   </div>
@@ -2148,6 +2231,12 @@
                     <p className="text-xs text-slate-400 mt-1">Rs. 350, free at subtotal Rs. 5,000 or more.</p>
                   </div>
                 </div>
+
+                {liveDuplicate && (
+                  <div className="mb-4 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-900">
+                    <span className="font-bold">Possible duplicate:</span> order {orderLabel(liveDuplicate)}{orderTimeLabel(liveDuplicate) ? ` (${orderTimeLabel(liveDuplicate)})` : ''} has the same phone, items and total within the last 24 hours. You will be asked before saving.
+                  </div>
+                )}
 
                 <div className="border-t border-pink-100 pt-4 mt-auto">
                   <div className="space-y-2 mb-4 text-sm text-slate-600">
