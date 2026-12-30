@@ -351,6 +351,41 @@ test('catalogue publication excludes unpublished, archived and invalid products'
   strictEqual((await db.collection('artifacts').doc(APP_ID).collection('public').doc('data').collection('publicProducts').doc('PRD-ELIGIBLE').get()).exists, false);
 });
 
+test('admin can create a multi-item manual order', async () => {
+  await resetCollections();
+  await seedProduct({ productId: 'PRD-ADMIN-1', stock: 5, price: 1000, name: 'Admin order product one' });
+  await seedProduct({ productId: 'PRD-ADMIN-2', stock: 3, price: 500, name: 'Admin order product two' });
+
+  const result = await wrapped.createAdminOrder({
+    auth: { uid: 'admin-uid', token: { admin: true } },
+    data: {
+      customerName: 'Manual Customer',
+      phone: '+94 77 123 4567',
+      email: 'manual@example.com',
+      customerEmail: 'manual@example.com',
+      city: 'Colombo',
+      address: 'Manual order address',
+      deliveryCharge: 350,
+      discount: 0,
+      status: 'pending',
+      paymentStatus: 'unpaid',
+      items: [
+        { productId: 'PRD-ADMIN-1', name: 'Admin order product one', price: 1000, qty: 2 },
+        { productId: 'PRD-ADMIN-2', name: 'Admin order product two', price: 500, qty: 1 }
+      ]
+    }
+  });
+
+  ok(result.orderId);
+  strictEqual(result.order.total, 2850);
+  strictEqual(Object.prototype.hasOwnProperty.call(result.order, 'accessTokenHash'), false);
+  const order = (await db.collection('artifacts').doc(APP_ID).collection('public').doc('data').collection('orders').doc(result.orderId).get()).data();
+  strictEqual(order.customerEmail, 'manual@example.com');
+  strictEqual(order.items.length, 2);
+  strictEqual((await db.collection('artifacts').doc(APP_ID).collection('public').doc('data').collection('products').doc('PRD-ADMIN-1').get()).data().stock, 3);
+  strictEqual((await db.collection('artifacts').doc(APP_ID).collection('public').doc('data').collection('products').doc('PRD-ADMIN-2').get()).data().stock, 2);
+});
+
 test('order cancellation restores stock and admin updates are restricted', async () => {
   await resetCollections();
   await seedProduct({ productId: 'PRD-1006', stock: 3, price: 500, name: 'Cancellation product' });
