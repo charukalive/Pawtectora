@@ -96,7 +96,7 @@ function normalizeEmail(value) {
 }
 
 function validateCustomerDetails(raw) {
-  const email = normalizeEmail(raw.email);
+  const email = normalizeEmail(raw.email || raw.customerEmail);
   const city = String(raw.city || '').trim();
   const deliveryInstructions = String(raw.deliveryInstructions || '').trim();
   if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
