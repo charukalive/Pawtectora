@@ -37,6 +37,9 @@ const PUBLIC_PRODUCTS_PATH = `artifacts/${APP_ID}/public/data/publicProducts`;
 const CUSTOMERS_PATH = `artifacts/${APP_ID}/public/data/customers`;
 const ORDERS_PATH = `artifacts/${APP_ID}/public/data/orders`;
 const ORDER_ATTEMPTS_PATH = `artifacts/${APP_ID}/public/data/orderAttempts`;
+const DELIVERY_FEE = 350;
+const FREE_DELIVERY_THRESHOLD = 5000;
+const SALE_STATUSES = ['confirmed', 'packing', 'prepared', 'packed', 'dispatched', 'delivered', 'completed'];
 
 function normalizePhone(value) {
   return String(value || '').replace(/\D+/g, '');
@@ -110,7 +113,7 @@ function validateCustomerDetails(raw) {
 
 function normalizeOrderStatus(value, fallback = 'pending') {
   const status = String(value || fallback).trim().toLowerCase();
-  const allowed = ['pending', 'awaiting_confirmation', 'confirmed', 'packing', 'prepared', 'dispatched', 'delivered', 'returned', 'cancelled'];
+  const allowed = ['pending', 'awaiting_confirmation', 'confirmed', 'packing', 'prepared', 'packed', 'dispatched', 'delivered', 'completed', 'returned', 'cancelled'];
   if (!allowed.includes(status)) {
     throw new HttpsError('invalid-argument', `Unsupported order status: ${status}.`);
   }
@@ -169,6 +172,100 @@ function orderItemsMatch(leftItems, rightItems) {
     selectedColour: String(item.selectedColour || item.colour || '').trim()
   }));
   return JSON.stringify(normalize(leftItems)) === JSON.stringify(normalize(rightItems));
+}
+
+function canonicalPhone(value) {
+  const digits = normalizePhone(value);
+  if (digits.startsWith('94') && digits.length === 11) return `0${digits.slice(2)}`;
+  return digits;
+}
+
+function isPickupOrder(raw, address) {
+  const method = String(raw?.deliveryMethod || '').trim().toLowerCase();
+  if (method === 'pickup' || method === 'store_pickup' || method === 'store pickup') return true;
+  return /store pickup/i.test(String(address || ''));
+}
+
+function calculateDeliveryCharge(subtotal, raw, address) {
+  if (isPickupOrder(raw, address)) return 0;
+  return roundMoney(subtotal) >= FREE_DELIVERY_THRESHOLD ? 0 : DELIVERY_FEE;
+}
+
+function formatOrderNumberLabel(orderNumber) {
+  return String(orderNumber).padStart(4, '0');
+}
+
+function orderCounterRef(db) {
+  return db.collection('artifacts').doc(APP_ID).collection('public').doc('data').collection('counters').doc('orderNumber');
+}
+
+// One-time base for the counter: if the counter doc does not exist yet, the
+// first new number continues after the current order count (or highest
+// existing order number, whichever is larger). After that the counter doc
+// inside each creation transaction is the single source of truth.
+async function prepareOrderNumberBase(db) {
+  const counterSnap = await orderCounterRef(db).get();
+  if (counterSnap.exists) return null;
+  const ordersSnap = await db.collection('artifacts').doc(APP_ID).collection('public').doc('data').collection('orders').select('orderNumber').get();
+  let highest = 0;
+  ordersSnap.forEach((doc) => { highest = Math.max(highest, Number(doc.data()?.orderNumber || 0)); });
+  return Math.max(ordersSnap.size, highest);
+}
+
+// Call inside a transaction after all other reads; writes the counter.
+async function assignOrderNumber(tx, db, baseIfCounterMissing) {
+  const counterRef = orderCounterRef(db);
+  const counterSnap = await tx.get(counterRef);
+  const last = counterSnap.exists
+    ? Number(counterSnap.data()?.lastOrderNumber || 0)
+    : Number(baseIfCounterMissing || 0);
+  const orderNumber = last + 1;
+  tx.set(counterRef, { lastOrderNumber: orderNumber, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+  return { orderNumber, orderNumberLabel: formatOrderNumberLabel(orderNumber) };
+}
+
+function itemsSignature(items) {
+  return (Array.isArray(items) ? items : [])
+    .map((item) => [
+      String(item.productId || '').trim(),
+      String(item.selectedColour || item.colour || '').trim().toLowerCase(),
+      Number(item.qty || 0),
+      roundMoney(item.price ?? item.unitPrice ?? 0)
+    ].join('|'))
+    .sort()
+    .join(';');
+}
+
+function orderCreatedAtMs(order) {
+  const value = order?.createdAt;
+  if (!value) return 0;
+  if (typeof value.toMillis === 'function') return value.toMillis();
+  if (typeof value.toDate === 'function') return value.toDate().getTime();
+  const parsed = new Date(value).getTime();
+  return Number.isNaN(parsed) ? 0 : parsed;
+}
+
+// Same phone, same items, same total within 24 hours, ignoring cancelled orders.
+async function findDuplicateOrder(db, { phone, items, total }) {
+  const canonical = canonicalPhone(phone);
+  if (!canonical) return null;
+  const variants = [...new Set([normalizePhone(phone), canonical, canonical.startsWith('0') ? `94${canonical.slice(1)}` : canonical])];
+  const snapshot = await db.collection('artifacts').doc(APP_ID).collection('public').doc('data').collection('orders')
+    .where('phone', 'in', variants.slice(0, 10))
+    .get();
+  const signature = itemsSignature(items);
+  const cutoff = Date.now() - 24 * 60 * 60 * 1000;
+  for (const doc of snapshot.docs) {
+    const order = doc.data() || {};
+    if (String(order.status || '').toLowerCase() === 'cancelled') continue;
+    if (canonicalPhone(order.phone) !== canonical) continue;
+    if (!isSameMoney(order.total || 0, total)) continue;
+    if (itemsSignature(order.items) !== signature) continue;
+    const createdMs = orderCreatedAtMs(order);
+    if (createdMs && createdMs < cutoff) continue;
+    return { orderId: order.orderId || doc.id, orderNumber: order.orderNumber || null, orderNumberLabel: order.orderNumberLabel || null };
+  }
+  return null;
 }
 
 async function assertAdmin(request) {
@@ -495,7 +592,7 @@ exports.getAdminDashboardStats = onCall(async (request) => {
   const today = new Date();
   const todayString = today.toISOString().slice(0, 10);
 
-  const completedSales = orders.filter((order) => ['confirmed', 'packing', 'prepared', 'dispatched', 'delivered'].includes(String(order.status || '').toLowerCase()));
+  const completedSales = orders.filter((order) => SALE_STATUSES.includes(String(order.status || '').toLowerCase()));
   const revenue = completedSales.reduce((sum, order) => sum + Number(order.total || 0), 0);
   const revenueToday = completedSales.filter((order) => {
     const dateValue = order.date || order.createdAt?.toDate?.() || order.createdAt;
@@ -537,9 +634,18 @@ exports.createAdminOrder = onCall(async (request) => {
   }
 
   const normalizedItems = aggregateItems(items);
-  const subtotal = normalizedItems.reduce((sum, item) => sum + roundMoney(item.price * item.qty), 0);
-  const deliveryCharge = roundMoney(raw.deliveryCharge || 0);
-  const total = roundMoney(subtotal + deliveryCharge - roundMoney(raw.discount || 0));
+  const subtotal = roundMoney(normalizedItems.reduce((sum, item) => sum + roundMoney(item.price * item.qty), 0));
+  const discount = roundMoney(raw.discount || 0);
+  const deliveryCharge = calculateDeliveryCharge(subtotal, raw, customerAddress);
+  const total = roundMoney(subtotal + deliveryCharge - discount);
+
+  if (raw.overrideDuplicate !== true) {
+    const duplicate = await findDuplicateOrder(db, { phone: customerPhone, items: normalizedItems, total });
+    if (duplicate) {
+      throw new HttpsError('already-exists', `DUPLICATE_ORDER: A similar order (${duplicate.orderNumberLabel || duplicate.orderId}) for this phone, items and total was created in the last 24 hours. Save again with override to create it anyway.`);
+    }
+  }
+  const orderNumberBase = await prepareOrderNumberBase(db);
 
   const customerQuery = await db.collection('artifacts').doc(APP_ID).collection('public').doc('data').collection('customers')
     .where('phone', '==', customerPhone)
@@ -569,6 +675,7 @@ exports.createAdminOrder = onCall(async (request) => {
       }
       productReads.push({ productRef, currentStock, qty });
     }
+    const { orderNumber, orderNumberLabel } = await assignOrderNumber(tx, db, orderNumberBase);
     for (const { productRef, currentStock, qty } of productReads) {
       tx.update(productRef, { stock: currentStock - qty, updatedAt: FieldValue.serverTimestamp() });
     }
@@ -596,6 +703,8 @@ exports.createAdminOrder = onCall(async (request) => {
 
     const payload = {
       orderId,
+      orderNumber,
+      orderNumberLabel,
       customerId,
       customerName,
       customerEmail: customerDetails.email,
@@ -613,7 +722,9 @@ exports.createAdminOrder = onCall(async (request) => {
         ...(item.selectedColour ? { selectedColour: item.selectedColour } : {})
       })),
       subtotal,
+      discount,
       deliveryCharge,
+      deliveryMethod: isPickupOrder(raw, customerAddress) ? 'pickup' : 'delivery',
       total,
       status: normalizeOrderStatus(raw.status || 'pending'),
       paymentStatus: normalizePaymentStatus(raw.paymentStatus || 'unpaid'),
@@ -660,12 +771,13 @@ exports.updateAdminOrder = onCall(async (request) => {
     paymentStatus: normalizePaymentStatus(request?.data?.paymentStatus || existingOrder.paymentStatus || 'unpaid'),
     orderType: normalizeOrderType(existingOrder.orderType || 'online'),
     items: Array.isArray(existingOrder.items) ? existingOrder.items : [],
-    subtotal: roundMoney(request?.data?.subtotal ?? existingOrder.subtotal ?? 0),
-    deliveryCharge: roundMoney(request?.data?.deliveryCharge ?? existingOrder.deliveryCharge ?? 0),
-    total: roundMoney(request?.data?.total ?? existingOrder.total ?? 0),
+    subtotal: roundMoney((Array.isArray(existingOrder.items) ? existingOrder.items : []).reduce((sum, item) => sum + roundMoney((item.price ?? item.unitPrice ?? 0) * Number(item.qty || 0)), 0) || existingOrder.subtotal || 0),
+    discount: roundMoney(request?.data?.discount ?? existingOrder.discount ?? 0),
     updatedAt: FieldValue.serverTimestamp()
   };
-
+  nextPayload.deliveryCharge = calculateDeliveryCharge(nextPayload.subtotal, { deliveryMethod: request?.data?.deliveryMethod || existingOrder.deliveryMethod }, nextPayload.address);
+  nextPayload.deliveryMethod = isPickupOrder({ deliveryMethod: request?.data?.deliveryMethod || existingOrder.deliveryMethod }, nextPayload.address) ? 'pickup' : 'delivery';
+  nextPayload.total = roundMoney(nextPayload.subtotal + nextPayload.deliveryCharge - nextPayload.discount);
   await orderRef.update(nextPayload);
   return { orderId, ...nextPayload };
 });
@@ -722,7 +834,6 @@ exports.createGuestOrder = onCall(async (request) => {
   const customerAddress = String(raw.address || '').trim();
   const customerDetails = validateCustomerDetails(raw);
   const orderTotal = roundMoney(raw.total || 0);
-  const deliveryCharge = roundMoney(raw.deliveryCharge || 0);
   const idempotencyKey = idempotencyKeyFromRequest(raw);
   const accessToken = createAccessToken();
   const accessTokenHash = hashAccessToken(accessToken);
@@ -801,10 +912,14 @@ exports.createGuestOrder = onCall(async (request) => {
     subtotal += serverPrice * item.qty;
   }
 
+  subtotal = roundMoney(subtotal);
+  const deliveryCharge = calculateDeliveryCharge(subtotal, raw, customerAddress);
   const expectedTotal = roundMoney(subtotal + deliveryCharge);
-  if (!isSameMoney(expectedTotal, orderTotal)) {
+  if (raw.total !== undefined && !isSameMoney(expectedTotal, orderTotal)) {
     throw new HttpsError('invalid-argument', 'Order total does not match the submitted items and delivery charge.');
   }
+  const duplicate = await findDuplicateOrder(db, { phone: customerPhone, items: normalizedItems, total: expectedTotal });
+  const orderNumberBase = await prepareOrderNumberBase(db);
 
   const customerQuery = await db.collection('artifacts').doc(APP_ID).collection('public').doc('data').collection('customers')
     .where('phone', '==', customerPhone)
@@ -833,6 +948,7 @@ exports.createGuestOrder = onCall(async (request) => {
       }
       productReads.push({ ref: productInfo.ref, nextStock });
     }
+    const { orderNumber, orderNumberLabel } = await assignOrderNumber(tx, db, orderNumberBase);
     for (const { ref, nextStock } of productReads) {
       tx.update(ref, { stock: nextStock, updatedAt: FieldValue.serverTimestamp() });
     }
@@ -860,6 +976,8 @@ exports.createGuestOrder = onCall(async (request) => {
 
     const orderPayload = {
       orderId,
+      orderNumber,
+      orderNumberLabel,
       customerId,
       customerName,
       phone: customerPhone,
@@ -877,7 +995,9 @@ exports.createGuestOrder = onCall(async (request) => {
         ...(item.selectedColour ? { selectedColour: item.selectedColour } : {})
       })),
       subtotal,
+      discount: 0,
       deliveryCharge,
+      deliveryMethod: isPickupOrder(raw, customerAddress) ? 'pickup' : 'delivery',
       total: expectedTotal,
       status: 'pending',
       paymentStatus: 'unpaid',
@@ -888,6 +1008,9 @@ exports.createGuestOrder = onCall(async (request) => {
     tx.set(orderRef, orderPayload);
     const response = {
       orderId,
+      orderNumber,
+      orderNumberLabel,
+      duplicateWarning: Boolean(duplicate),
       customerId,
       status: 'pending',
       paymentStatus: 'unpaid',
@@ -957,8 +1080,10 @@ exports.createWhatsAppOrderRequest = onCall(async (request) => {
     subtotal += serverPrice * item.qty;
   }
 
-  const deliveryCharge = roundMoney(raw.deliveryCharge || 0);
+  subtotal = roundMoney(subtotal);
+  const deliveryCharge = calculateDeliveryCharge(subtotal, raw, customerAddress);
   const total = roundMoney(subtotal + deliveryCharge);
+  const orderNumberBase = await prepareOrderNumberBase(db);
   if (raw.total !== undefined && !isSameMoney(total, raw.total)) {
     throw new HttpsError('invalid-argument', 'Order total does not match the submitted items and delivery charge.');
   }
@@ -988,7 +1113,9 @@ exports.createWhatsAppOrderRequest = onCall(async (request) => {
       ...(item.selectedColour ? { selectedColour: item.selectedColour } : {})
     })),
     subtotal,
+    discount: 0,
     deliveryCharge,
+    deliveryMethod: isPickupOrder(raw, customerAddress) ? 'pickup' : 'delivery',
     total,
     status: 'awaiting_confirmation',
     paymentStatus: 'unpaid',
@@ -997,16 +1124,20 @@ exports.createWhatsAppOrderRequest = onCall(async (request) => {
     updatedAt: FieldValue.serverTimestamp()
   };
 
-  await db.runTransaction(async (tx) => {
+  const assigned = await db.runTransaction(async (tx) => {
+    const { orderNumber, orderNumberLabel } = await assignOrderNumber(tx, db, orderNumberBase);
+    orderPayload.orderNumber = orderNumber;
+    orderPayload.orderNumberLabel = orderNumberLabel;
     if (existingCustomer) {
       tx.update(customerRef, { name: customerName, email: customerDetails.email, city: customerDetails.city, address: customerAddress, updatedAt: FieldValue.serverTimestamp() });
     } else {
       tx.set(customerRef, { id: customerId, name: customerName, email: customerDetails.email, phone: customerPhone, city: customerDetails.city, address: customerAddress, createdAt: FieldValue.serverTimestamp(), updatedAt: FieldValue.serverTimestamp() });
     }
     tx.set(orderRef, orderPayload);
+    return { orderNumber, orderNumberLabel };
   });
 
-  return { orderId, status: orderPayload.status, paymentStatus: orderPayload.paymentStatus, total, accessToken, message: 'WhatsApp request recorded and awaits confirmation.' };
+  return { orderId, orderNumber: assigned.orderNumber, orderNumberLabel: assigned.orderNumberLabel, status: orderPayload.status, paymentStatus: orderPayload.paymentStatus, total, accessToken, message: 'WhatsApp request recorded and awaits confirmation.' };
 });
 
 exports.confirmWhatsAppOrder = onCall(async (request) => {
@@ -1081,6 +1212,8 @@ exports.getOrderStatus = onCall(async (request) => {
 
   return {
     orderId: order.orderId || orderId,
+    orderNumber: order.orderNumber || null,
+    orderNumberLabel: order.orderNumberLabel || null,
     status: order.status || 'pending',
     paymentStatus: order.paymentStatus || 'unpaid',
     total: order.total || 0
@@ -1153,7 +1286,7 @@ exports.adminUpdateOrderState = onCall(async (request) => {
     if (update.status === 'cancelled') {
       throw new HttpsError('failed-precondition', 'Use cancelOrder with a cancellation reason.');
     }
-    if (order.orderType === 'whatsapp' && ['confirmed', 'packing', 'prepared', 'dispatched', 'delivered'].includes(update.status) && order.stockReserved !== true) {
+    if (order.orderType === 'whatsapp' && SALE_STATUSES.includes(update.status) && order.stockReserved !== true) {
       throw new HttpsError('failed-precondition', 'Confirm the WhatsApp request before advancing its sales status.');
     }
   }
