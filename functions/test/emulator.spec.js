@@ -20,6 +20,7 @@ const wrapped = {
   updateCustomerSatisfaction: functionsTest.wrap(backend.updateCustomerSatisfaction),
   getAdminDashboardStats: functionsTest.wrap(backend.getAdminDashboardStats),
   createAdminOrder: functionsTest.wrap(backend.createAdminOrder),
+  backfillOrderNumbers: functionsTest.wrap(backend.backfillOrderNumbers),
   updateAdminOrder: functionsTest.wrap(backend.updateAdminOrder),
   getAdminOrders: functionsTest.wrap(backend.getAdminOrders),
   getAdminCustomers: functionsTest.wrap(backend.getAdminCustomers),
@@ -432,6 +433,59 @@ test('order numbers increment, delivery rule applies, duplicate warning and pack
   strictEqual(completed.status, 'completed');
   const stats = await wrapped.getAdminDashboardStats({ ...admin, data: {} });
   strictEqual(stats.completedSales, 1);
+});
+
+test('requested order number is honoured once, backfill numbers old orders oldest first and is idempotent', async () => {
+  await resetCollections();
+  await seedProduct({ productId: 'PRD-NUM-REQ', stock: 20, price: 1000, name: 'Requested number product' });
+  const admin = { auth: { uid: 'admin-uid', token: { admin: true } } };
+  const base = {
+    customerName: 'Requested Customer', email: 'requested@example.com',
+    city: 'Colombo', address: 'Requested Street', status: 'pending', paymentStatus: 'unpaid',
+    items: [{ productId: 'PRD-NUM-REQ', name: 'Requested number product', price: 1000, qty: 1 }]
+  };
+  const ordersCol = db.collection('artifacts').doc(APP_ID).collection('public').doc('data').collection('orders');
+
+  // Legacy orders without numbers, seeded out of order.
+  await ordersCol.doc('ORD-LEGACY-NEWER').set({ orderId: 'ORD-LEGACY-NEWER', status: 'delivered', total: 1000, createdAt: new Date('2026-12-02T00:00:00Z') });
+  await ordersCol.doc('ORD-LEGACY-OLDER').set({ orderId: 'ORD-LEGACY-OLDER', status: 'delivered', total: 1000, createdAt: new Date('2026-12-01T00:00:00Z') });
+  await ordersCol.doc('ORD-LEGACY-NUMBERED').set({ orderId: 'ORD-LEGACY-NUMBERED', orderNumber: 40, orderNumberLabel: '0040', status: 'delivered', total: 1000, createdAt: new Date('2026-11-30T00:00:00Z') });
+
+  // Manual form can request an exact number.
+  const requested = await wrapped.createAdminOrder({ ...admin, data: { ...base, phone: '077 555 0404', requestedOrderNumber: '0050' } });
+  strictEqual(requested.order.orderNumber, 50);
+  strictEqual(requested.order.orderNumberLabel, '0050');
+
+  // The same number again is rejected, and invalid numbers are rejected.
+  await assert.rejects(
+    () => wrapped.createAdminOrder({ ...admin, data: { ...base, phone: '077 555 0505', requestedOrderNumber: 50 } }),
+    /ORDER_NUMBER_TAKEN/
+  );
+  await assert.rejects(
+    () => wrapped.createAdminOrder({ ...admin, data: { ...base, phone: '077 555 0606', requestedOrderNumber: '12A' } }),
+    /digits only/
+  );
+
+  // Auto numbering continues after the requested number.
+  const auto = await wrapped.createAdminOrder({ ...admin, data: { ...base, phone: '077 555 0707' } });
+  strictEqual(auto.order.orderNumber, 51);
+
+  // Backfill assigns the two legacy orders after the highest number, oldest first.
+  const backfill = await wrapped.backfillOrderNumbers({ ...admin, data: {} });
+  strictEqual(backfill.assignedCount, 2);
+  strictEqual(backfill.firstOrderNumberLabel, '0052');
+  strictEqual(backfill.lastOrderNumberLabel, '0053');
+  strictEqual((await ordersCol.doc('ORD-LEGACY-OLDER').get()).data().orderNumberLabel, '0052');
+  strictEqual((await ordersCol.doc('ORD-LEGACY-NEWER').get()).data().orderNumberLabel, '0053');
+  strictEqual((await ordersCol.doc('ORD-LEGACY-NUMBERED').get()).data().orderNumberLabel, '0040');
+
+  // Second run is a no-op and non-admins are rejected.
+  const again = await wrapped.backfillOrderNumbers({ ...admin, data: {} });
+  strictEqual(again.assignedCount, 0);
+  await assert.rejects(
+    () => wrapped.backfillOrderNumbers({ auth: { uid: 'guest-uid', token: { admin: false } }, data: {} }),
+    /Admin authorization is required/
+  );
 });
 
 test('order cancellation restores stock and admin updates are restricted', async () => {
