@@ -212,15 +212,30 @@ async function prepareOrderNumberBase(db) {
   return Math.max(ordersSnap.size, highest);
 }
 
+function parseRequestedOrderNumber(value) {
+  if (value === undefined || value === null || String(value).trim() === '') return null;
+  const text = String(value).trim();
+  if (!/^\d+$/.test(text)) {
+    throw new HttpsError('invalid-argument', 'Order number must contain digits only, for example 0001.');
+  }
+  const orderNumber = Number(text);
+  if (!Number.isInteger(orderNumber) || orderNumber < 1 || orderNumber > 999999) {
+    throw new HttpsError('invalid-argument', 'Order number must be between 1 and 999999.');
+  }
+  return orderNumber;
+}
+
 // Call inside a transaction after all other reads; writes the counter.
-async function assignOrderNumber(tx, db, baseIfCounterMissing) {
+// A requested number is used as-is and the counter advances to at least it,
+// so later auto numbers never collide with it.
+async function assignOrderNumber(tx, db, baseIfCounterMissing, requestedOrderNumber = null) {
   const counterRef = orderCounterRef(db);
   const counterSnap = await tx.get(counterRef);
   const last = counterSnap.exists
     ? Number(counterSnap.data()?.lastOrderNumber || 0)
     : Number(baseIfCounterMissing || 0);
-  const orderNumber = last + 1;
-  tx.set(counterRef, { lastOrderNumber: orderNumber, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+  const orderNumber = requestedOrderNumber || (last + 1);
+  tx.set(counterRef, { lastOrderNumber: Math.max(last, orderNumber), updatedAt: FieldValue.serverTimestamp() }, { merge: true });
   return { orderNumber, orderNumberLabel: formatOrderNumberLabel(orderNumber) };
 }
 
@@ -633,6 +648,7 @@ exports.createAdminOrder = onCall(async (request) => {
     throw new HttpsError('invalid-argument', 'Customer details and at least one item are required.');
   }
 
+  const requestedOrderNumber = parseRequestedOrderNumber(raw.requestedOrderNumber);
   const normalizedItems = aggregateItems(items);
   const subtotal = roundMoney(normalizedItems.reduce((sum, item) => sum + roundMoney(item.price * item.qty), 0));
   const discount = roundMoney(raw.discount || 0);
@@ -675,7 +691,17 @@ exports.createAdminOrder = onCall(async (request) => {
       }
       productReads.push({ productRef, currentStock, qty });
     }
-    const { orderNumber, orderNumberLabel } = await assignOrderNumber(tx, db, orderNumberBase);
+    if (requestedOrderNumber) {
+      const takenSnap = await tx.get(
+        db.collection('artifacts').doc(APP_ID).collection('public').doc('data').collection('orders')
+          .where('orderNumber', '==', requestedOrderNumber)
+          .limit(1)
+      );
+      if (!takenSnap.empty) {
+        throw new HttpsError('already-exists', `ORDER_NUMBER_TAKEN: Order number ${formatOrderNumberLabel(requestedOrderNumber)} is already used by another order. Choose a different number or leave it blank for auto.`);
+      }
+    }
+    const { orderNumber, orderNumberLabel } = await assignOrderNumber(tx, db, orderNumberBase, requestedOrderNumber);
     for (const { productRef, currentStock, qty } of productReads) {
       tx.update(productRef, { stock: currentStock - qty, updatedAt: FieldValue.serverTimestamp() });
     }
@@ -738,6 +764,69 @@ exports.createAdminOrder = onCall(async (request) => {
   });
 
   return { order: result, orderId, accessToken };
+});
+
+// Assigns order numbers to existing orders that do not have one yet,
+// oldest first, continuing after the highest number already in use.
+// Idempotent: a second run assigns 0.
+exports.backfillOrderNumbers = onCall(async (request) => {
+  await assertAdmin(request);
+  const db = getDb();
+  const ordersRef = db.collection('artifacts').doc(APP_ID).collection('public').doc('data').collection('orders');
+  const [ordersSnap, counterSnap] = await Promise.all([
+    ordersRef.select('orderNumber', 'orderNumberLabel', 'createdAt').get(),
+    orderCounterRef(db).get()
+  ]);
+
+  let highest = counterSnap.exists ? Number(counterSnap.data()?.lastOrderNumber || 0) : 0;
+  const missing = [];
+  ordersSnap.forEach((doc) => {
+    const order = doc.data() || {};
+    const existing = Number(order.orderNumber || 0);
+    if (existing > 0) {
+      highest = Math.max(highest, existing);
+    } else {
+      missing.push({ ref: doc.ref, id: doc.id, createdMs: orderCreatedAtMs(order) });
+    }
+  });
+  missing.sort((a, b) => (a.createdMs - b.createdMs) || a.id.localeCompare(b.id));
+
+  if (missing.length === 0) {
+    return { assignedCount: 0, firstOrderNumber: null, firstOrderNumberLabel: null, lastOrderNumber: null, lastOrderNumberLabel: null, totalOrders: ordersSnap.size };
+  }
+
+  let next = highest;
+  const assignments = missing.map((entry) => {
+    next += 1;
+    return { ref: entry.ref, orderNumber: next, orderNumberLabel: formatOrderNumberLabel(next) };
+  });
+
+  for (let i = 0; i < assignments.length; i += 400) {
+    const batch = db.batch();
+    for (const assignment of assignments.slice(i, i + 400)) {
+      batch.update(assignment.ref, {
+        orderNumber: assignment.orderNumber,
+        orderNumberLabel: assignment.orderNumberLabel,
+        updatedAt: FieldValue.serverTimestamp()
+      });
+    }
+    await batch.commit();
+  }
+  await orderCounterRef(db).set(
+    { lastOrderNumber: next, updatedAt: FieldValue.serverTimestamp() },
+    { merge: true }
+  );
+
+  const first = assignments[0];
+  const lastAssignment = assignments[assignments.length - 1];
+  return {
+    assignedCount: assignments.length,
+    firstOrderNumber: first.orderNumber,
+    firstOrderNumberLabel: first.orderNumberLabel,
+    lastOrderNumber: lastAssignment.orderNumber,
+    lastOrderNumberLabel: lastAssignment.orderNumberLabel,
+    totalOrders: ordersSnap.size
+  };
 });
 
 exports.updateAdminOrder = onCall(async (request) => {
@@ -1446,6 +1535,7 @@ module.exports = {
   updateCustomerSatisfaction: exports.updateCustomerSatisfaction,
   getAdminDashboardStats: exports.getAdminDashboardStats,
   createAdminOrder: exports.createAdminOrder,
+  backfillOrderNumbers: exports.backfillOrderNumbers,
   updateAdminOrder: exports.updateAdminOrder,
   getAdminOrders: exports.getAdminOrders,
   getAdminCustomers: exports.getAdminCustomers,
