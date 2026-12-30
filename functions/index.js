@@ -536,7 +536,8 @@ exports.createAdminOrder = onCall(async (request) => {
     throw new HttpsError('invalid-argument', 'Customer details and at least one item are required.');
   }
 
-  const subtotal = items.reduce((sum, item) => sum + roundMoney(Number(item.price || item.unitPrice || 0) * Number(item.qty || 0)), 0);
+  const normalizedItems = aggregateItems(items);
+  const subtotal = normalizedItems.reduce((sum, item) => sum + roundMoney(item.price * item.qty), 0);
   const deliveryCharge = roundMoney(raw.deliveryCharge || 0);
   const total = roundMoney(subtotal + deliveryCharge - roundMoney(raw.discount || 0));
 
@@ -551,20 +552,24 @@ exports.createAdminOrder = onCall(async (request) => {
   const accessToken = createAccessToken();
   const orderRef = db.collection('artifacts').doc(APP_ID).collection('public').doc('data').collection('orders').doc(orderId);
 
+  const productQuantities = new Map();
+  for (const item of normalizedItems) {
+    productQuantities.set(item.productId, (productQuantities.get(item.productId) || 0) + item.qty);
+  }
+
   const result = await db.runTransaction(async (tx) => {
-    for (const item of items) {
-      const productId = String(item.productId || '').trim();
-      if (!productId) {
-        throw new HttpsError('invalid-argument', 'Each item requires a product ID.');
-      }
+    // Firestore requires every transaction read before any write.
+    const productReads = [];
+    for (const [productId, qty] of productQuantities.entries()) {
       const productRef = db.collection('artifacts').doc(APP_ID).collection('public').doc('data').collection('products').doc(productId);
       const productSnap = await tx.get(productRef);
-      const productData = productSnap.data() || {};
-      const currentStock = Number(productData.stock || 0);
-      const qty = Number(item.qty || 0);
+      const currentStock = Number(productSnap.data()?.stock || 0);
       if (!productSnap.exists || currentStock < qty) {
         throw new HttpsError('failed-precondition', `Insufficient stock for product ${productId}.`);
       }
+      productReads.push({ productRef, currentStock, qty });
+    }
+    for (const { productRef, currentStock, qty } of productReads) {
       tx.update(productRef, { stock: currentStock - qty, updatedAt: FieldValue.serverTimestamp() });
     }
 
@@ -600,12 +605,12 @@ exports.createAdminOrder = onCall(async (request) => {
       deliveryInstructions: String(raw.deliveryInstructions || '').trim(),
       orderType: 'online',
       accessTokenHash: hashAccessToken(accessToken),
-      items: items.map((item) => ({
-        productId: String(item.productId || '').trim(),
-        name: String(item.name || ''),
-        price: roundMoney(item.price || item.unitPrice || 0),
-        qty: Number(item.qty || 0),
-        ...(item.selectedColour || item.colour ? { selectedColour: String(item.selectedColour || item.colour).trim() } : {})
+      items: normalizedItems.map((item) => ({
+        productId: item.productId,
+        name: item.name,
+        price: roundMoney(item.price),
+        qty: item.qty,
+        ...(item.selectedColour ? { selectedColour: item.selectedColour } : {})
       })),
       subtotal,
       deliveryCharge,
@@ -617,7 +622,8 @@ exports.createAdminOrder = onCall(async (request) => {
     };
 
     tx.set(orderRef, payload);
-    return payload;
+    const { accessTokenHash, createdAt, updatedAt, ...order } = payload;
+    return order;
   });
 
   return { order: result, orderId, accessToken };
@@ -817,6 +823,7 @@ exports.createGuestOrder = onCall(async (request) => {
       return attemptSnapshot.data().result;
     }
 
+    const productReads = [];
     for (const [productId, productInfo] of productDocsMap.entries()) {
       const productSnap = await tx.get(productInfo.ref);
       const productData = productSnap.data() || {};
@@ -824,7 +831,10 @@ exports.createGuestOrder = onCall(async (request) => {
       if (nextStock < 0) {
         throw new HttpsError('failed-precondition', `Stock changed before checkout for product ${productId}.`);
       }
-      tx.update(productInfo.ref, { stock: nextStock, updatedAt: FieldValue.serverTimestamp() });
+      productReads.push({ ref: productInfo.ref, nextStock });
+    }
+    for (const { ref, nextStock } of productReads) {
+      tx.update(ref, { stock: nextStock, updatedAt: FieldValue.serverTimestamp() });
     }
 
     if (!customerDoc) {
@@ -1019,6 +1029,7 @@ exports.confirmWhatsAppOrder = onCall(async (request) => {
     for (const item of items) {
       productQuantities.set(item.productId, (productQuantities.get(item.productId) || 0) + item.qty);
     }
+    const productReads = [];
     for (const [productId, requiredQty] of productQuantities.entries()) {
       const productRef = db.collection('artifacts').doc(APP_ID).collection('public').doc('data').collection('products').doc(productId);
       const productSnap = await tx.get(productRef);
@@ -1026,6 +1037,9 @@ exports.confirmWhatsAppOrder = onCall(async (request) => {
       if (!productSnap.exists || productSnap.data()?.published !== true || productSnap.data()?.archived === true || stock < requiredQty) {
         throw new HttpsError('failed-precondition', `Product ${productId} is not available or has insufficient stock.`);
       }
+      productReads.push({ productRef, stock, requiredQty });
+    }
+    for (const { productRef, stock, requiredQty } of productReads) {
       tx.update(productRef, { stock: stock - requiredQty, updatedAt: FieldValue.serverTimestamp() });
     }
     tx.update(orderRef, { status: 'confirmed', stockReserved: true, updatedAt: FieldValue.serverTimestamp() });
@@ -1098,12 +1112,16 @@ exports.cancelOrder = onCall(async (request) => {
       for (const item of aggregateItems(order.items || [])) {
         productQuantities.set(item.productId, (productQuantities.get(item.productId) || 0) + item.qty);
       }
+      const productReads = [];
       for (const [productId, restoredQty] of productQuantities.entries()) {
         const productRef = db.collection('artifacts').doc(APP_ID).collection('public').doc('data').collection('products').doc(productId);
         const productSnap = await tx.get(productRef);
         if (productSnap.exists) {
-          tx.update(productRef, { stock: Number(productSnap.data().stock || 0) + restoredQty, updatedAt: FieldValue.serverTimestamp() });
+          productReads.push({ productRef, stock: Number(productSnap.data().stock || 0), restoredQty });
         }
+      }
+      for (const { productRef, stock, restoredQty } of productReads) {
+        tx.update(productRef, { stock: stock + restoredQty, updatedAt: FieldValue.serverTimestamp() });
       }
     }
     tx.update(orderRef, { status: 'cancelled', paymentStatus: 'cancelled', cancellationReason, stockRestored: stockWasReserved, updatedAt: FieldValue.serverTimestamp() });
