@@ -43,7 +43,7 @@ const CUSTOMER_PATH = `artifacts/${APP_ID}/public/data/customers`;
 
 async function resetCollections() {
   const root = db.collection('artifacts').doc(APP_ID).collection('public').doc('data');
-  for (const collectionName of ['products', 'customers', 'orders', 'publicProducts', 'orderAttempts', 'orderStatusRateLimits', 'transportBookings']) {
+  for (const collectionName of ['products', 'customers', 'orders', 'publicProducts', 'orderAttempts', 'orderStatusRateLimits', 'transportBookings', 'counters']) {
     const snapshot = await root.collection(collectionName).get();
     await Promise.all(snapshot.docs.map((doc) => doc.ref.delete()));
   }
@@ -191,8 +191,8 @@ test('out-of-stock products are rejected and customer cannot read another order'
         email: 'guest@example.com',
         city: 'Galle',
         address: 'No Stock Street',
-        deliveryCharge: 0,
-        total: 500,
+        deliveryCharge: 350,
+        total: 850,
         items: [{ productId: 'PRD-1003', qty: 1, unitPrice: 500, name: 'Zero stock product' }]
       }
     }),
@@ -225,8 +225,8 @@ test('archived products cannot be ordered through guest checkout', async () => {
       email: 'archived@example.com',
       city: 'Colombo',
       address: 'Archived Street',
-      deliveryCharge: 0,
-      total: 600,
+      deliveryCharge: 350,
+      total: 950,
       items: [{ productId: 'PRD-ARCHIVED-ORDER', name: 'Archived order product', qty: 1, unitPrice: 600 }]
     } }),
     /Product PRD-ARCHIVED-ORDER is not available/
@@ -243,8 +243,8 @@ test('concurrent last-unit purchase only one order succeeds', async () => {
     email: 'concurrent@example.com',
     city: 'Colombo',
     address: 'Last Unit Place',
-    deliveryCharge: 0,
-    total: 750,
+    deliveryCharge: 350,
+    total: 1100,
     items: [{ productId: 'PRD-1004', qty: 1, unitPrice: 750, name: 'Last unit product' }]
   };
 
@@ -386,6 +386,54 @@ test('admin can create a multi-item manual order', async () => {
   strictEqual((await db.collection('artifacts').doc(APP_ID).collection('public').doc('data').collection('products').doc('PRD-ADMIN-2').get()).data().stock, 2);
 });
 
+test('order numbers increment, delivery rule applies, duplicate warning and packed/completed statuses work', async () => {
+  await resetCollections();
+  await seedProduct({ productId: 'PRD-NUM-1', stock: 20, price: 1000, name: 'Numbered product' });
+  await seedProduct({ productId: 'PRD-NUM-2', stock: 20, price: 2500, name: 'Free delivery product' });
+  const admin = { auth: { uid: 'admin-uid', token: { admin: true } } };
+  const base = {
+    customerName: 'Number Customer', phone: '077 555 0101', email: 'number@example.com',
+    city: 'Colombo', address: 'Number Street', status: 'pending', paymentStatus: 'unpaid'
+  };
+
+  // Under Rs. 5,000: Rs. 350 delivery added by backend even if client sends 0.
+  const first = await wrapped.createAdminOrder({ ...admin, data: { ...base, deliveryCharge: 0, items: [{ productId: 'PRD-NUM-1', name: 'Numbered product', price: 1000, qty: 1 }] } });
+  strictEqual(first.order.orderNumber, 1);
+  strictEqual(first.order.orderNumberLabel, '0001');
+  strictEqual(first.order.deliveryCharge, 350);
+  strictEqual(first.order.total, 1350);
+
+  // Same phone, items and total within 24h is rejected as duplicate.
+  await assert.rejects(
+    () => wrapped.createAdminOrder({ ...admin, data: { ...base, phone: '+94 77 555 0101', items: [{ productId: 'PRD-NUM-1', name: 'Numbered product', price: 1000, qty: 1 }] } }),
+    /DUPLICATE_ORDER/
+  );
+
+  // Override saves anyway and the number increments.
+  const second = await wrapped.createAdminOrder({ ...admin, data: { ...base, overrideDuplicate: true, items: [{ productId: 'PRD-NUM-1', name: 'Numbered product', price: 1000, qty: 1 }] } });
+  strictEqual(second.order.orderNumber, 2);
+  strictEqual(second.order.orderNumberLabel, '0002');
+
+  // At Rs. 5,000 subtotal delivery is free.
+  const third = await wrapped.createAdminOrder({ ...admin, data: { ...base, phone: '077 555 0202', items: [{ productId: 'PRD-NUM-2', name: 'Free delivery product', price: 2500, qty: 2 }] } });
+  strictEqual(third.order.orderNumber, 3);
+  strictEqual(third.order.deliveryCharge, 0);
+  strictEqual(third.order.total, 5000);
+
+  // Pickup is free even under the threshold.
+  const pickup = await wrapped.createAdminOrder({ ...admin, data: { ...base, phone: '077 555 0303', address: 'Pawtectora Store Pickup (Colombo 07, Sri Lanka)', items: [{ productId: 'PRD-NUM-1', name: 'Numbered product', price: 1000, qty: 1 }] } });
+  strictEqual(pickup.order.deliveryCharge, 0);
+  strictEqual(pickup.order.total, 1000);
+
+  // Packed and completed are accepted sales statuses.
+  const packed = await wrapped.adminUpdateOrderState({ ...admin, data: { orderId: first.orderId, status: 'packed' } });
+  strictEqual(packed.status, 'packed');
+  const completed = await wrapped.adminUpdateOrderState({ ...admin, data: { orderId: first.orderId, status: 'completed' } });
+  strictEqual(completed.status, 'completed');
+  const stats = await wrapped.getAdminDashboardStats({ ...admin, data: {} });
+  strictEqual(stats.completedSales, 1);
+});
+
 test('order cancellation restores stock and admin updates are restricted', async () => {
   await resetCollections();
   await seedProduct({ productId: 'PRD-1006', stock: 3, price: 500, name: 'Cancellation product' });
@@ -524,7 +572,7 @@ test('unconfirmed WhatsApp requests are excluded from sales and cancellation res
   await seedProduct({ productId: 'PRD-WA-2', stock: 2, price: 700, name: 'Reporting product' });
   const request = await wrapped.createWhatsAppOrderRequest({ data: {
     customerName: 'Pending Customer', phone: '+94 77 444 5555', email: 'pending@example.com', city: 'Matara', address: 'Pending Street',
-    deliveryCharge: 0, total: 700, items: [{ productId: 'PRD-WA-2', name: 'Reporting product', qty: 1, unitPrice: 700 }]
+    deliveryCharge: 350, total: 1050, items: [{ productId: 'PRD-WA-2', name: 'Reporting product', qty: 1, unitPrice: 700 }]
   } });
   const statsBefore = await wrapped.getAdminDashboardStats({ auth: { uid: 'admin-uid', token: { admin: true } }, data: {} });
   strictEqual(statsBefore.completedSales, 0);
