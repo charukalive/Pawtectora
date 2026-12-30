@@ -66,6 +66,22 @@
         0% { transform: rotate(0deg); }
         100% { transform: rotate(360deg); }
       }
+      /* Motion micro-interactions: press sink + spring back, never blocks entry */
+      button { transition: transform 180ms cubic-bezier(0.34, 1.56, 0.64, 1); }
+      button:active:not(:disabled) { transform: scale(0.95); }
+      .order-card { transition: transform 350ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 350ms ease-out, border-color 350ms ease-out; }
+      .order-card:hover { transform: translateY(-2px); }
+      .success-tick circle { stroke-dasharray: 166; stroke-dashoffset: 166; animation: tick-circle 300ms ease-out forwards; }
+      .success-tick path { stroke-dasharray: 48; stroke-dashoffset: 48; animation: tick-mark 170ms ease-out 300ms forwards; }
+      @keyframes tick-circle { to { stroke-dashoffset: 0; } }
+      @keyframes tick-mark { to { stroke-dashoffset: 0; } }
+      .rolling-digit { display: inline-block; animation: roll-digit 350ms cubic-bezier(0.22, 1, 0.36, 1) both; }
+      @keyframes roll-digit { from { transform: translateY(0.6em); opacity: 0; } to { transform: translateY(0); opacity: 1; } }
+      @media (prefers-reduced-motion: reduce) {
+        button, .order-card { transition: none; }
+        button:active:not(:disabled), .order-card:hover { transform: none; }
+        .success-tick circle, .success-tick path, .rolling-digit { animation: none; stroke-dashoffset: 0; }
+      }
     </style>
 </head>
 <body>
@@ -243,11 +259,12 @@
             alert('No orders to export.');
             return;
           }
-          const headers = ['Order ID', 'Date', 'Customer Name', 'Phone', 'Email', 'City', 'Address', 'Status', 'Payment Method', 'Items Count', 'Subtotal (LKR)', 'Delivery Charge (LKR)', 'Total (LKR)', 'Courier', 'Tracking Number'];
+          const headers = ['Order Number', 'Order ID', 'Date', 'Customer Name', 'Phone', 'Email', 'City', 'Address', 'Status', 'Payment Method', 'Items Count', 'Subtotal (LKR)', 'Delivery Charge (LKR)', 'Total (LKR)', 'Courier', 'Tracking Number'];
           const rows = ordersList.map(o => {
             const dateStr = getOrderDate(o) ? new Date(getOrderDate(o)).toLocaleString() : '';
             const itemsSummary = (o.items || []).map(i => `${i.name || i.productId} x${i.qty || 1}`).join('; ');
             return [
+              `"${(o.orderNumberLabel || '').replace(/"/g, '""')}"`,
               `"${(o.orderId || o.id || '').replace(/"/g, '""')}"`,
               `"${dateStr.replace(/"/g, '""')}"`,
               `"${(o.customerName || '').replace(/"/g, '""')}"`,
@@ -304,6 +321,97 @@
           return Number.isNaN(date.getTime()) ? '' : date.toISOString();
         };
 
+        const DELIVERY_FEE = 350;
+        const FREE_DELIVERY_THRESHOLD = 5000;
+        const SALE_STATUSES = ['confirmed', 'packing', 'prepared', 'packed', 'dispatched', 'delivered', 'completed'];
+
+        const canonicalPhone = (value) => {
+          const digits = String(value || '').replace(/\D+/g, '');
+          return digits.startsWith('94') && digits.length === 11 ? `0${digits.slice(2)}` : digits;
+        };
+        const orderLabel = (order) => order?.orderNumberLabel || (order?.orderNumber ? String(order.orderNumber).padStart(4, '0') : (order?.orderId || order?.id || ''));
+        const canonicalStatus = (status) => {
+          const value = String(status || 'pending').toLowerCase();
+          if (value === 'awaiting_confirmation') return 'pending';
+          if (['confirmed', 'packing', 'prepared'].includes(value)) return 'packed';
+          return value;
+        };
+        const statusLabel = (status) => ({
+          pending: 'Pending', packed: 'Packed', dispatched: 'Dispatched', delivered: 'Delivered',
+          completed: 'Completed', returned: 'Returned', cancelled: 'Cancelled'
+        })[canonicalStatus(status)] || canonicalStatus(status);
+        const orderMatchesSearch = (order, rawTerm) => {
+          const term = String(rawTerm || '').trim().toLowerCase();
+          if (!term) return true;
+          const digits = term.replace(/\D+/g, '');
+          const isBareNumber = /^\d+$/.test(term);
+          if (isBareNumber && digits.length <= 4) {
+            return Boolean(order.orderNumber) && Number(digits) === Number(order.orderNumber);
+          }
+          if (!isBareNumber && orderLabel(order).toLowerCase().includes(term)) return true;
+          if (String(order.orderId || order.id || '').toLowerCase().includes(term)) return true;
+          if (String(order.customerName || '').toLowerCase().includes(term)) return true;
+          if (digits.length >= 3 && canonicalPhone(order.phone).includes(canonicalPhone(digits))) return true;
+          return false;
+        };
+        const whatsappOrderUrl = (order) => {
+          let phone = String(order.phone || '').replace(/\D+/g, '');
+          if (phone.startsWith('0')) phone = `94${phone.slice(1)}`;
+          const text = `Hello ${order.customerName || ''},\n\nHere is the update for your Pawtectora order:\n*Order No:* ${orderLabel(order)}\n*Status:* ${statusLabel(order.status)}\n*Total Amount:* ${formatCurrency(order.total || 0)}\n\nThank you for shopping with us!`;
+          return `https://api.whatsapp.com/send?phone=${phone}&text=${encodeURIComponent(text)}`;
+        };
+        const adminItemsSignature = (items) => (Array.isArray(items) ? items : [])
+          .map(i => [i.productId, String(i.selectedColour || i.colour || '').toLowerCase(), Number(i.qty || 0), Number(i.price ?? i.unitPrice ?? 0)].join('|'))
+          .sort().join(';');
+        const findDuplicateInOrders = (orders, candidate) => {
+          const cutoff = Date.now() - 24 * 60 * 60 * 1000;
+          return (orders || []).find(order => {
+            if (String(order.status || '').toLowerCase() === 'cancelled') return false;
+            if (canonicalPhone(order.phone) !== canonicalPhone(candidate.phone)) return false;
+            if (Math.abs(Number(order.total || 0) - Number(candidate.total || 0)) >= 0.01) return false;
+            if (adminItemsSignature(order.items) !== adminItemsSignature(candidate.items)) return false;
+            const created = getOrderDate(order) ? new Date(getOrderDate(order)).getTime() : 0;
+            return !created || created >= cutoff;
+          }) || null;
+        };
+        const colomboDateString = (date = new Date()) => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Colombo', year: 'numeric', month: '2-digit', day: '2-digit' }).format(date);
+        const orderColomboDate = (order) => {
+          const iso = getOrderDate(order);
+          return iso ? colomboDateString(new Date(iso)) : '';
+        };
+        function RollingNumber({ text }) {
+          return (
+            <span aria-label={text}>
+              {String(text).split('').map((ch, i) => (
+                <span key={`${i}-${ch}`} className={/\d/.test(ch) ? 'rolling-digit' : ''} style={{ animationDelay: `${i * 100}ms` }}>{ch}</span>
+              ))}
+            </span>
+          );
+        }
+        function SuccessTick() {
+          return (
+            <svg className="success-tick inline-block align-[-4px] mr-2" width="20" height="20" viewBox="0 0 52 52" fill="none" aria-hidden="true">
+              <circle cx="26" cy="26" r="24" stroke="#16a34a" strokeWidth="3" />
+              <path d="M14 27l8 8 16-17" stroke="#16a34a" strokeWidth="4" strokeLinecap="round" strokeLinejoin="round" />
+            </svg>
+          );
+        }
+        function DuplicateWarningModal({ duplicate, onSaveAnyway, onCancel }) {
+          if (!duplicate) return null;
+          return (
+            <div className="fixed inset-0 bg-slate-900/50 z-50 flex items-center justify-center p-4">
+              <div className="bg-white rounded-2xl p-6 max-w-sm w-full shadow-xl">
+                <h3 className="text-xl font-bold text-slate-900 mb-2">Possible duplicate order</h3>
+                <p className="text-slate-600 mb-6">A similar order{duplicate.orderLabel ? ` (${duplicate.orderLabel})` : ''} for this phone, items and total was created in the last 24 hours. Save this as a new order anyway?</p>
+                <div className="flex gap-3 justify-end">
+                  <button onClick={onCancel} className="px-4 py-2 text-slate-600 hover:bg-slate-100 rounded-lg font-medium">Cancel</button>
+                  <button onClick={onSaveAnyway} className="px-4 py-2 bg-pink-500 hover:bg-pink-600 text-white rounded-lg font-medium">Save anyway</button>
+                </div>
+              </div>
+            </div>
+          );
+        }
+
         function App() {
           // --- State ---
           const [user, setUser] = useState(null);
@@ -324,6 +432,7 @@
           const [isSidebarOpen, setIsSidebarOpen] = useState(false);
           const [confirmModal, setConfirmModal] = useState({ isOpen: false, title: '', message: '', onConfirm: null });
           const [notice, setNotice] = useState(null);
+          const [duplicatePrompt, setDuplicatePrompt] = useState(null);
           const [loginEmail, setLoginEmail] = useState(isLocalEnvironment ? 'admin@pawtectora.local' : 'pawtectora@gmail.com');
           const [loginPassword, setLoginPassword] = useState(isLocalEnvironment ? 'LocalAdmin123!' : '');
           const [signingIn, setSigningIn] = useState(false);
@@ -547,6 +656,8 @@
                 address: newOrderData.address || 'Delivery address',
                 deliveryInstructions: newOrderData.deliveryInstructions || '',
                 deliveryCharge: Number(newOrderData.deliveryCharge || 0),
+                deliveryMethod: newOrderData.deliveryMethod || 'delivery',
+                overrideDuplicate: newOrderData.overrideDuplicate === true,
                 discount: Number(newOrderData.discount || 0),
                 status: 'pending',
                 paymentStatus: 'unpaid',
@@ -557,11 +668,16 @@
                   qty: item.qty
                 }))
               });
-              setNotice({ type: 'success', text: `Order ${result.orderId} created successfully.` });
+              setNotice({ type: 'success', text: `Order ${result.order?.orderNumberLabel || result.orderNumberLabel || result.orderId} created successfully.` });
               setCurrentView('dashboard');
             } catch (error) {
               console.error('Create order backend error:', error);
-              setNotice({ type: 'error', text: error?.message || 'Order creation was rejected by the backend.' });
+              if (String(error?.message || '').includes('DUPLICATE_ORDER')) {
+                setNotice(null);
+                setDuplicatePrompt({ data: newOrderData, orderLabel: '' });
+              } else {
+                setNotice({ type: 'error', text: error?.message || 'Order creation was rejected by the backend.' });
+              }
             }
           };
 
@@ -581,6 +697,8 @@
                 paymentStatus: updatedOrderData.paymentStatus || originalOrder.paymentStatus,
                 items: updatedOrderData.items.map((item) => ({ productId: item.productId, name: item.name, price: item.price, qty: item.qty })),
                 subtotal: Number(updatedOrderData.subtotal || 0),
+                discount: Number(updatedOrderData.discount || 0),
+                deliveryMethod: updatedOrderData.deliveryMethod || originalOrder.deliveryMethod || 'delivery',
                 deliveryCharge: Number(updatedOrderData.deliveryCharge || 0),
                 total: Number(updatedOrderData.total || 0)
               });
@@ -833,7 +951,7 @@
                          onDeleteOrder={handleDeleteOrder}
                        />;
               case 'new_order':
-                return <NewOrderView products={products} onCancel={() => setCurrentView('dashboard')} onSave={handleCreateOrder} />;
+                return <NewOrderView products={products} orders={orders} onCancel={() => setCurrentView('dashboard')} onSave={handleCreateOrder} />;
               case 'edit_order':
                 return <NewOrderView products={products} onCancel={() => setCurrentView('order_details')} onSave={(data) => handleUpdateOrder(data, selectedOrder)} initialOrder={selectedOrder} />;
               case 'products':
@@ -1101,7 +1219,7 @@
                       notice.type === 'error' ? 'border-red-200 bg-red-50 text-red-700' :
                       'border-blue-200 bg-blue-50 text-blue-700'
                     }`}>
-                      {notice.text}
+                      {notice.type === 'success' && <SuccessTick />}{notice.text}
                     </div>
                   )}
                   <div className="max-w-5xl mx-auto pb-8">
@@ -1110,6 +1228,11 @@
                 </div>
               </main>
 
+              <DuplicateWarningModal
+                duplicate={duplicatePrompt}
+                onCancel={() => setDuplicatePrompt(null)}
+                onSaveAnyway={() => { const data = duplicatePrompt.data; setDuplicatePrompt(null); handleCreateOrder({ ...data, overrideDuplicate: true }); }}
+              />
               <ConfirmModal 
                 isOpen={confirmModal.isOpen} 
                 title={confirmModal.title} 
@@ -1160,28 +1283,28 @@
           const [dateFilter, setDateFilter] = useState('');
           const [sortBy, setSortBy] = useState('Newest');
 
-          // --- Insights Calculations ---
-          const today = new Date().toISOString().split('T')[0];
-          const ordersToday = orders.filter(order => getOrderDate(order).startsWith(today));
+          // --- Insights Calculations (Asia/Colombo day) ---
+          const today = colomboDateString();
+          const ordersToday = orders.filter(order => orderColomboDate(order) === today);
           const revenueToday = ordersToday
-            .filter(order => ['confirmed', 'packing', 'prepared', 'dispatched', 'delivered'].includes(String(order.status || '').toLowerCase()))
+            .filter(order => SALE_STATUSES.includes(String(order.status || '').toLowerCase()))
             .reduce((sum, order) => sum + Number(order.total || 0), 0);
-          const pendingOrdersCount = orders.filter(order => ['pending', 'awaiting_confirmation'].includes(String(order.status || '').toLowerCase())).length;
-          const lowStockCount = products.filter(p => p.stock <= 5).length;
+          const pendingOrdersCount = orders.filter(order => canonicalStatus(order.status) === 'pending').length;
+          const lowStockProducts = products.filter(p => Number(p.stock || 0) <= 5)
+            .sort((a, b) => Number(a.stock || 0) - Number(b.stock || 0));
+          const lowStockCount = lowStockProducts.length;
 
           const filteredOrders = orders.filter(order => {
-            const matchesSearch = searchTerm === '' || 
-              order.orderId.toLowerCase().includes(searchTerm.toLowerCase()) ||
-              (order.customerName && order.customerName.toLowerCase().includes(searchTerm.toLowerCase()));
-            const matchesStatus = statusFilter === 'All' || String(order.status || '').toLowerCase() === statusFilter;
-            const matchesDate = dateFilter === '' || getOrderDate(order).startsWith(dateFilter);
+            const matchesSearch = orderMatchesSearch(order, searchTerm);
+            const matchesStatus = statusFilter === 'All' || canonicalStatus(order.status) === statusFilter;
+            const matchesDate = dateFilter === '' || orderColomboDate(order) === dateFilter;
             
             return matchesSearch && matchesStatus && matchesDate;
           }).sort((a, b) => {
             if (sortBy === 'Newest') return new Date(getOrderDate(b)) - new Date(getOrderDate(a));
             if (sortBy === 'Oldest') return new Date(getOrderDate(a)) - new Date(getOrderDate(b));
-            if (sortBy === 'OrderZ-A') return b.orderId.localeCompare(a.orderId);
-            if (sortBy === 'OrderA-Z') return a.orderId.localeCompare(b.orderId);
+            if (sortBy === 'OrderZ-A') return Number(b.orderNumber || 0) - Number(a.orderNumber || 0) || String(b.orderId).localeCompare(String(a.orderId));
+            if (sortBy === 'OrderA-Z') return Number(a.orderNumber || 0) - Number(b.orderNumber || 0) || String(a.orderId).localeCompare(String(b.orderId));
             return 0;
           });
 
@@ -1221,11 +1344,11 @@
               <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
                 <div className="bg-white p-4 rounded-xl shadow-sm border border-pink-100 flex flex-col gap-2">
                   <div className="flex items-center gap-2 text-slate-500"><TrendingUp size={16}/> <span className="text-sm font-medium">Revenue Today</span></div>
-                  <span className="text-xl font-bold text-pink-600">{formatCurrency(revenueToday)}</span>
+                  <span className="text-xl font-bold text-pink-600"><RollingNumber text={formatCurrency(revenueToday)} /></span>
                 </div>
                 <div className="bg-white p-4 rounded-xl shadow-sm border border-pink-100 flex flex-col gap-2">
                   <div className="flex items-center gap-2 text-slate-500"><ShoppingCart size={16}/> <span className="text-sm font-medium">Orders Today</span></div>
-                  <span className="text-xl font-bold text-slate-800">{ordersToday.length}</span>
+                  <span className="text-xl font-bold text-slate-800"><RollingNumber text={String(ordersToday.length)} /></span>
                 </div>
                 <div className="bg-white p-4 rounded-xl shadow-sm border border-pink-100 flex flex-col gap-2">
                   <div className="flex items-center gap-2 text-slate-500"><Clock size={16}/> <span className="text-sm font-medium">Pending Orders</span></div>
@@ -1237,6 +1360,22 @@
                 </div>
               </div>
 
+              {lowStockCount > 0 && (
+                <div className="bg-red-50 border border-red-200 rounded-xl p-4">
+                  <div className="flex items-center gap-2 text-red-700 font-semibold text-sm mb-2">
+                    <AlertCircle size={16}/> Low stock alert, {lowStockCount} item{lowStockCount === 1 ? '' : 's'} at 5 or less
+                  </div>
+                  <ul className="text-sm text-red-800 space-y-1">
+                    {lowStockProducts.map(product => (
+                      <li key={product.id} className="flex justify-between gap-4">
+                        <span>{product.name} <span className="text-red-400 text-xs">{product.id}</span></span>
+                        <span className="font-semibold">{Number(product.stock || 0) <= 0 ? 'Out of stock' : `${product.stock} left`}</span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
               {/* Filters & Sorting */}
               <div className="bg-white p-4 rounded-xl shadow-sm border border-pink-100 flex flex-col lg:flex-row gap-4">
                 <div className="flex-1 relative">
@@ -1245,7 +1384,7 @@
                   </div>
                   <input 
                     type="text" 
-                    placeholder="Search Order ID or Customer Name..." 
+                    placeholder="Search order number, name, or phone..."
                     value={searchTerm}
                     onChange={(e) => setSearchTerm(e.target.value)}
                     className="w-full pl-10 pr-4 py-2 border border-pink-200 rounded-lg focus:ring-2 focus:ring-pink-500 outline-none text-slate-700"
@@ -1265,12 +1404,10 @@
                   >
                     <option value="All">All Statuses</option>
                     <option value="pending">Pending</option>
-                    <option value="awaiting_confirmation">Awaiting Confirmation</option>
-                    <option value="confirmed">Confirmed</option>
-                    <option value="packing">Packing</option>
-                    <option value="prepared">Prepared</option>
+                    <option value="packed">Packed</option>
                     <option value="dispatched">Dispatched</option>
                     <option value="delivered">Delivered</option>
+                    <option value="completed">Completed</option>
                     <option value="returned">Returned</option>
                     <option value="cancelled">Cancelled</option>
                   </select>
@@ -1289,26 +1426,38 @@
 
               <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-4">
                 {filteredOrders.map(order => (
-                  <button
+                  <div
                     key={order.orderId}
                     onClick={() => onViewOrder(order)}
-                    className="bg-white p-6 rounded-2xl border border-pink-100 shadow-sm hover:shadow-md hover:border-pink-300 transition-all flex flex-col items-center justify-center gap-2 group relative"
+                    className="order-card cursor-pointer bg-white p-6 rounded-2xl border border-pink-100 shadow-sm hover:shadow-md hover:border-pink-300 flex flex-col items-center justify-center gap-2 group relative"
                   >
                     <FileText size={28} className="text-pink-300 group-hover:text-pink-500 transition-colors" />
-                    <span className="text-lg font-bold text-pink-900">{order.orderId}</span>
+                    <span className="text-lg font-bold text-pink-900">#{orderLabel(order)}</span>
+                    {order.orderNumberLabel && <span className="text-[11px] text-slate-400 -mt-1">{order.orderId}</span>}
                     <span className="text-xs text-slate-500 w-full truncate text-center" title={order.customerName}>{order.customerName}</span>
-                    <span className={`mt-1 text-xs px-2.5 py-0.5 rounded-full font-medium capitalize ${
-                      order.status === 'delivered' ? 'bg-emerald-100 text-emerald-700' :
-                      order.status === 'prepared' ? 'bg-purple-100 text-purple-700' :
-                      order.status === 'dispatched' ? 'bg-blue-100 text-blue-700' :
-                      order.status === 'returned' ? 'bg-amber-100 text-amber-800' :
-                      order.status === 'cancelled' ? 'bg-red-100 text-red-700' :
-                      ['confirmed', 'packing'].includes(order.status) ? 'bg-indigo-100 text-indigo-700' :
+                    <span className="text-xs font-medium text-slate-600">{formatCurrency(order.total || 0)}</span>
+                    <span className={`mt-1 text-xs px-2.5 py-0.5 rounded-lg font-medium ${
+                      canonicalStatus(order.status) === 'completed' ? 'bg-emerald-100 text-emerald-700' :
+                      canonicalStatus(order.status) === 'delivered' ? 'bg-emerald-50 text-emerald-700' :
+                      canonicalStatus(order.status) === 'dispatched' ? 'bg-blue-100 text-blue-700' :
+                      canonicalStatus(order.status) === 'returned' ? 'bg-amber-100 text-amber-800' :
+                      canonicalStatus(order.status) === 'cancelled' ? 'bg-red-100 text-red-700' :
+                      canonicalStatus(order.status) === 'packed' ? 'bg-indigo-100 text-indigo-700' :
                       'bg-yellow-100 text-yellow-800'
                     }`}>
-                      {order.status || 'pending'}
+                      {statusLabel(order.status)}
                     </span>
-                  </button>
+                    {order.phone && (
+                      <button
+                        type="button"
+                        title="WhatsApp customer"
+                        onClick={(e) => { e.stopPropagation(); window.open(whatsappOrderUrl(order), '_blank'); }}
+                        className="mt-1 px-3 py-1.5 bg-green-600 hover:bg-green-700 text-white text-xs font-medium rounded-lg"
+                      >
+                        WhatsApp
+                      </button>
+                    )}
+                  </div>
                 ))}
                 {filteredOrders.length === 0 && orders.length > 0 && (
                   <div className="col-span-full py-12 text-center text-slate-400 border-2 border-dashed border-pink-200 rounded-2xl">
@@ -1364,7 +1513,7 @@
               formattedPhone = '94' + formattedPhone.substring(1);
             }
             
-            const msg = `🐾 *Pawtectora Parcel Dispatched!* 🚚\n\nDear ${order.customerName},\nGreat news! Your Pawtectora order *#${order.orderId}* has been handed over to our courier partner for islandwide delivery.\n\n📦 *Courier:* ${courierName}\n🔖 *Tracking / Waybill No:* ${trackingNumber}${trackingUrl ? `\n🌐 *Track Link:* ${trackingUrl}` : ''}\n💵 *COD Amount to Pay:* ${formatCurrency(order.total)}\n📍 *Destination:* ${order.city || 'Delivery Address'}\n\nPlease keep the exact cash ready if paying by COD. For any inquiries, call our hotline at 070 731 1222.\n\nThank you for choosing Pawtectora! 🐶🐱`;
+            const msg = `🐾 *Pawtectora Parcel Dispatched!* 🚚\n\nDear ${order.customerName},\nGreat news! Your Pawtectora order *#${orderLabel(order)}* has been handed over to our courier partner for islandwide delivery.\n\n📦 *Courier:* ${courierName}\n🔖 *Tracking / Waybill No:* ${trackingNumber}${trackingUrl ? `\n🌐 *Track Link:* ${trackingUrl}` : ''}\n💵 *COD Amount to Pay:* ${formatCurrency(order.total)}\n📍 *Destination:* ${order.city || 'Delivery Address'}\n\nPlease keep the exact cash ready if paying by COD. For any inquiries, call our hotline at 070 731 1222.\n\nThank you for choosing Pawtectora! 🐶🐱`;
             
             window.open(`https://api.whatsapp.com/send?phone=${formattedPhone}&text=${encodeURIComponent(msg)}`, '_blank');
             setShowDispatchModal(false);
@@ -1375,7 +1524,7 @@
             if (formattedPhone.startsWith('0')) {
                formattedPhone = '94' + formattedPhone.substring(1);
             }
-            const text = `Hello ${order.customerName},\n\nHere is the update for your Pawtectora order:\n*Order No:* ${order.orderId}\n*Invoice No:* ${order.invoiceId}\n*Status:* ${order.status}\n*Total Amount:* ${formatCurrency(order.total)}\n\nThank you for shopping with us! 🐾`;
+            const text = `Hello ${order.customerName},\n\nHere is the update for your Pawtectora order:\n*Order No:* ${orderLabel(order)}\n*Status:* ${statusLabel(order.status)}\n*Total Amount:* ${formatCurrency(order.total)}\n\nThank you for shopping with us!`;
             window.open(`https://api.whatsapp.com/send?phone=${formattedPhone}&text=${encodeURIComponent(text)}`, '_blank');
           };
 
@@ -1388,8 +1537,8 @@
               <div id="printable-invoice" className="bg-white rounded-2xl shadow-sm border border-pink-100 overflow-hidden">
                 <div className="bg-pink-50/50 p-6 md:p-8 border-b border-pink-100 flex flex-col sm:flex-row justify-between items-start gap-4">
                   <div>
-                    <h2 className="text-2xl md:text-3xl font-bold text-pink-900 mb-1">Order {order.orderId}</h2>
-                    <p className="text-sm md:text-base text-slate-500">Invoice Ref: {order.invoiceId}</p>
+                    <h2 className="text-2xl md:text-3xl font-bold text-pink-900 mb-1">Order #{orderLabel(order)}</h2>
+                    <p className="text-sm md:text-base text-slate-500">{order.orderNumberLabel ? `Ref: ${order.orderId}` : `Invoice Ref: ${order.invoiceId || order.orderId}`}</p>
                   </div>
                   <div className="text-left sm:text-right w-full sm:w-auto border-t sm:border-t-0 border-pink-100 pt-4 sm:pt-0">
                     <div className="text-xl md:text-2xl font-bold text-pink-600 flex items-center justify-start sm:justify-end gap-2">
@@ -1431,17 +1580,15 @@
                   <div className="no-print w-full">
                      <h3 className="text-sm font-semibold text-pink-800 uppercase tracking-wider mb-4">Order Status</h3>
                      <select 
-                        value={order.status}
+                        value={canonicalStatus(order.status)}
                         onChange={(e) => onUpdateStatus(order.orderId, e.target.value)}
                         className="w-full sm:max-w-xs p-2 border border-pink-200 rounded-lg focus:ring-2 focus:ring-pink-500 outline-none bg-white text-slate-700 font-medium"
                       >
                         <option value="pending">Pending</option>
-                        <option value="awaiting_confirmation">Awaiting Confirmation</option>
-                        <option value="confirmed">Confirmed</option>
-                        <option value="packing">Packing</option>
-                        <option value="prepared">Prepared / Ready to Ship</option>
+                        <option value="packed">Packed</option>
                         <option value="dispatched">Dispatched / Out for Delivery</option>
                         <option value="delivered">Delivered</option>
+                        <option value="completed">Completed</option>
                         <option value="returned">Returned</option>
                         <option value="cancelled">Cancelled</option>
                      </select>
@@ -1745,7 +1892,7 @@
           );
         }
 
-        function NewOrderView({ products, onCancel, onSave, initialOrder }) {
+        function NewOrderView({ products, orders = [], onCancel, onSave, initialOrder }) {
           const [customerName, setCustomerName] = useState(initialOrder ? initialOrder.customerName : '');
           const [phone, setPhone] = useState(initialOrder ? initialOrder.phone : '');
           const [customerEmail, setCustomerEmail] = useState(initialOrder ? initialOrder.customerEmail : '');
@@ -1753,8 +1900,8 @@
           const [address, setAddress] = useState(initialOrder ? initialOrder.address : '');
           const [deliveryInstructions, setDeliveryInstructions] = useState(initialOrder ? initialOrder.deliveryInstructions : '');
           const [cart, setCart] = useState(initialOrder ? initialOrder.items : []);
-          const [discount, setDiscount] = useState(initialOrder ? initialOrder.discount : 0);
-          const [deliveryCharge, setDeliveryCharge] = useState(initialOrder ? initialOrder.deliveryCharge : 0);
+          const [discount, setDiscount] = useState(initialOrder ? (initialOrder.discount || 0) : 0);
+          const [duplicatePrompt, setDuplicatePrompt] = useState(null);
           
           // Item search & filtering in App
           const [searchTerm, setSearchTerm] = useState('');
@@ -1813,24 +1960,38 @@
           };
 
           const subtotal = cart.reduce((sum, item) => sum + (item.price * item.qty), 0);
-          const total = subtotal - Number(discount || 0) + Number(deliveryCharge || 0);
+          const isPickup = /store pickup/i.test(address || '') || initialOrder?.deliveryMethod === 'pickup';
+          const deliveryCharge = isPickup || subtotal >= FREE_DELIVERY_THRESHOLD ? 0 : DELIVERY_FEE;
+          const total = subtotal - Number(discount || 0) + deliveryCharge;
+
+          const buildOrderData = (overrideDuplicate) => ({
+            customerName,
+            phone,
+            customerEmail,
+            city,
+            address,
+            deliveryInstructions,
+            items: cart.map(({ productId, name, price, qty, selectedColour }) => ({ productId, name, price, qty, ...(selectedColour ? { selectedColour } : {}) })),
+            subtotal,
+            discount: Number(discount || 0),
+            deliveryCharge,
+            deliveryMethod: isPickup ? 'pickup' : 'delivery',
+            overrideDuplicate: overrideDuplicate === true,
+            total
+          });
 
           const handleSubmit = (e) => {
             e.preventDefault();
             if (!customerName || !phone || !customerEmail || !city || !address || cart.length === 0) return;
-            onSave({ 
-              customerName, 
-              phone, 
-              customerEmail,
-              city,
-              address,
-              deliveryInstructions,
-              items: cart.map(({ productId, name, price, qty }) => ({ productId, name, price, qty })), 
-              subtotal,
-              discount: Number(discount || 0),
-              deliveryCharge: Number(deliveryCharge || 0),
-              total 
-            });
+            const data = buildOrderData(false);
+            if (!initialOrder) {
+              const duplicate = findDuplicateInOrders(orders, data);
+              if (duplicate) {
+                setDuplicatePrompt({ orderLabel: orderLabel(duplicate) });
+                return;
+              }
+            }
+            onSave(data);
           };
 
           return (
@@ -1977,8 +2138,14 @@
                     <input type="number" min="0" value={discount} onChange={e => setDiscount(e.target.value)} className="w-full p-2 border border-pink-200 rounded-lg focus:ring-2 focus:ring-pink-500 outline-none" />
                   </div>
                   <div>
-                    <label className="block text-sm font-medium text-slate-700 mb-1">Delivery Charge (LKR)</label>
-                    <input type="number" min="0" value={deliveryCharge} onChange={e => setDeliveryCharge(e.target.value)} className="w-full p-2 border border-pink-200 rounded-lg focus:ring-2 focus:ring-pink-500 outline-none" />
+                    <label className="block text-sm font-medium text-slate-700 mb-1">Delivery Charge (auto)</label>
+                    <div className="w-full p-2 border border-pink-100 bg-pink-50/50 rounded-lg text-slate-700 flex items-center justify-between">
+                      <span>{deliveryCharge > 0 ? formatCurrency(deliveryCharge) : 'Free'}</span>
+                      {deliveryCharge === 0 && subtotal > 0 && (
+                        <span className="text-xs font-semibold text-green-700 bg-green-100 px-2 py-0.5 rounded-lg">{isPickup ? 'Store pickup' : 'Free delivery'}</span>
+                      )}
+                    </div>
+                    <p className="text-xs text-slate-400 mt-1">Rs. 350, free at subtotal Rs. 5,000 or more.</p>
                   </div>
                 </div>
 
@@ -1986,7 +2153,7 @@
                   <div className="space-y-2 mb-4 text-sm text-slate-600">
                      <div className="flex justify-between"><span>Subtotal:</span> <span>{formatCurrency(subtotal)}</span></div>
                      {Number(discount) > 0 && <div className="flex justify-between text-green-600"><span>Discount:</span> <span>-{formatCurrency(discount)}</span></div>}
-                     {Number(deliveryCharge) > 0 && <div className="flex justify-between"><span>Delivery:</span> <span>+{formatCurrency(deliveryCharge)}</span></div>}
+                     <div className="flex justify-between"><span>Delivery:</span> <span>{deliveryCharge > 0 ? `+${formatCurrency(deliveryCharge)}` : 'Free'}</span></div>
                   </div>
                   <div className="flex justify-between items-center mb-6 border-t border-pink-100 pt-4 mt-2">
                     <span className="text-lg font-bold text-slate-700">Total:</span>
@@ -2002,6 +2169,11 @@
                   </div>
                 </div>
               </div>
+              <DuplicateWarningModal
+                duplicate={duplicatePrompt}
+                onCancel={() => setDuplicatePrompt(null)}
+                onSaveAnyway={() => { setDuplicatePrompt(null); onSave(buildOrderData(true)); }}
+              />
             </div>
           );
         }
@@ -2762,11 +2934,40 @@
         function ReportsView({ orders, products, customers }) {
           const [startDate, setStartDate] = useState('');
           const [endDate, setEndDate] = useState('');
+          const [reportDate, setReportDate] = useState(colomboDateString());
+
+          const daily = useMemo(() => {
+            const dayOrders = orders.filter(order => orderColomboDate(order) === reportDate);
+            const revenue = dayOrders
+              .filter(order => SALE_STATUSES.includes(String(order.status || '').toLowerCase()))
+              .reduce((sum, order) => sum + Number(order.total || 0), 0);
+            const paymentSplit = {};
+            dayOrders.forEach(order => {
+              const method = order.paymentMethod || order.paymentStatus || 'COD';
+              paymentSplit[method] = (paymentSplit[method] || 0) + Number(order.total || 0);
+            });
+            const productSales = {};
+            dayOrders
+              .filter(order => SALE_STATUSES.includes(String(order.status || '').toLowerCase()))
+              .forEach(order => (order.items || []).forEach(item => {
+                if (!productSales[item.productId]) productSales[item.productId] = { name: item.name || item.productId, qty: 0, revenue: 0 };
+                productSales[item.productId].qty += Number(item.qty || 0);
+                productSales[item.productId].revenue += Number(item.price || 0) * Number(item.qty || 0);
+              }));
+            return {
+              dayOrders,
+              revenue,
+              pending: dayOrders.filter(o => canonicalStatus(o.status) === 'pending').length,
+              completed: dayOrders.filter(o => canonicalStatus(o.status) === 'completed').length,
+              paymentSplit: Object.entries(paymentSplit).sort((a, b) => b[1] - a[1]),
+              topProducts: Object.values(productSales).sort((a, b) => b.qty - a.qty).slice(0, 5)
+            };
+          }, [orders, reportDate]);
 
           const filteredOrders = useMemo(() => {
             return orders.filter(order => {
               const orderDate = getOrderDate(order).split('T')[0];
-              const isCompletedSale = ['confirmed', 'packing', 'prepared', 'dispatched', 'delivered'].includes(String(order.status || '').toLowerCase());
+              const isCompletedSale = SALE_STATUSES.includes(String(order.status || '').toLowerCase());
               if (startDate && orderDate < startDate) return false;
               if (endDate && orderDate > endDate) return false;
               return isCompletedSale;
@@ -2868,6 +3069,48 @@
                         <X size={14}/>
                       </button>
                     )}
+                  </div>
+                </div>
+              </div>
+
+              <div className="bg-white p-6 rounded-2xl shadow-sm border border-pink-100">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-4">
+                  <h3 className="text-lg font-bold text-pink-900">Daily Sales Report</h3>
+                  <div className="flex items-center gap-2">
+                    <input type="date" value={reportDate} onChange={(e) => setReportDate(e.target.value)}
+                      className="p-2 border border-pink-200 rounded-lg focus:ring-2 focus:ring-pink-500 outline-none text-slate-600 text-sm" />
+                    <button onClick={() => exportOrdersToCSV(daily.dayOrders)}
+                      className="bg-white hover:bg-pink-50 text-slate-700 border border-pink-200 px-3 py-2 rounded-lg flex items-center gap-1.5 text-xs font-semibold">
+                      <Download size={15} /> Day CSV
+                    </button>
+                  </div>
+                </div>
+                <div className="grid grid-cols-2 md:grid-cols-4 gap-4 text-center">
+                  <div className="bg-pink-50/50 rounded-xl p-4"><p className="text-xs text-slate-500">Orders</p><p className="text-xl font-bold text-slate-800">{daily.dayOrders.length}</p></div>
+                  <div className="bg-pink-50/50 rounded-xl p-4"><p className="text-xs text-slate-500">Revenue</p><p className="text-xl font-bold text-pink-600">{formatCurrency(daily.revenue)}</p></div>
+                  <div className="bg-pink-50/50 rounded-xl p-4"><p className="text-xs text-slate-500">Pending</p><p className="text-xl font-bold text-yellow-600">{daily.pending}</p></div>
+                  <div className="bg-pink-50/50 rounded-xl p-4"><p className="text-xs text-slate-500">Completed</p><p className="text-xl font-bold text-emerald-600">{daily.completed}</p></div>
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-6 mt-4">
+                  <div>
+                    <h4 className="text-sm font-semibold text-slate-700 mb-2">Payment split</h4>
+                    {daily.paymentSplit.length === 0 && <p className="text-sm text-slate-400">No orders this day.</p>}
+                    {daily.paymentSplit.map(([method, amount]) => (
+                      <div key={method} className="flex justify-between text-sm py-1 border-b border-pink-50">
+                        <span className="capitalize text-slate-600">{method}</span>
+                        <span className="font-medium text-slate-800">{formatCurrency(amount)}</span>
+                      </div>
+                    ))}
+                  </div>
+                  <div>
+                    <h4 className="text-sm font-semibold text-slate-700 mb-2">Top products</h4>
+                    {daily.topProducts.length === 0 && <p className="text-sm text-slate-400">No sales this day.</p>}
+                    {daily.topProducts.map((product, idx) => (
+                      <div key={idx} className="flex justify-between text-sm py-1 border-b border-pink-50">
+                        <span className="text-slate-600">{product.name} x{product.qty}</span>
+                        <span className="font-medium text-slate-800">{formatCurrency(product.revenue)}</span>
+                      </div>
+                    ))}
                   </div>
                 </div>
               </div>
